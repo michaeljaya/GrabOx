@@ -1,0 +1,17 @@
+package com.grabox.downloader.domain
+
+import java.io.File
+
+interface MediaEngine {
+    suspend fun ensureInitialized(): Result<Unit>
+    suspend fun fetchPreview(canonicalUrl: String, platform: PlatformSource): Result<MediaPreview>
+    suspend fun executeDownload(
+        job: DownloadJob,
+        workDir: File,
+        onProgress: (progressPercent: Float, status: JobStatus, detail: String) -> Unit
+    ): Result<File>
+    fun cancelJob(jobId: String)
+    fun getExtractorVersion(): String?
+    suspend fun updateExtractor(): Result<String>
+    suspend fun autoUpdateStableIfNeeded(): Result<Boolean>
+}

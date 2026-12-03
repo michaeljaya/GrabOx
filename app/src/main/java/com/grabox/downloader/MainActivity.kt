@@ -1,0 +1,165 @@
+package com.grabox.downloader
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import com.grabox.downloader.ui.GrabOxScreen
+import com.grabox.downloader.ui.GrabOxSplashOverlay
+import com.grabox.downloader.ui.GrabOxViewModel
+import com.grabox.downloader.ui.theme.GrabOxTheme
+
+class MainActivity : ComponentActivity() {
+
+    private val requestPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ -> }
+
+    private val viewModel: GrabOxViewModel by viewModels {
+        val app = application as GrabOxApplication
+        object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                return GrabOxViewModel(
+                    application = app,
+                    mediaEngine = app.mediaEngine,
+                    historyStore = app.historyStore
+                ) as T
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT
+            ),
+            navigationBarStyle = SystemBarStyle.light(
+                android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.TRANSPARENT
+            )
+        )
+        requestNecessaryRuntimePermissions()
+        val launchedWithShare = handleIncomingShareIntent(intent)
+
+        setContent {
+            val state by viewModel.uiState.collectAsState()
+            var showSplash by rememberSaveable { mutableStateOf(!launchedWithShare) }
+
+            LaunchedEffect(state.isDarkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (state.isDarkTheme) {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (state.isDarkTheme) {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                    }
+                )
+            }
+
+            GrabOxTheme(darkTheme = state.isDarkTheme) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    GrabOxScreen(
+                        state = state,
+                        customFileName = viewModel.customFileNameField,
+                        customCreator = viewModel.customCreatorField,
+                        onUrlChange = viewModel::onUrlInputChanged,
+                        onClearUrl = viewModel::onClearUrl,
+                        onAnalyzeUrl = viewModel::analyzeCurrentUrl,
+                        onCancelMetadata = viewModel::cancelMetadataFetch,
+                        onSelectFormat = viewModel::onSelectOutputFormat,
+                        onSelectBitrate = viewModel::onSelectAudioBitrate,
+                        onSelectVideoQuality = viewModel::onSelectVideoQuality,
+                        onSelectCarouselClip = viewModel::onSelectCarouselClip,
+                        onCustomFileNameChange = viewModel::onCustomFileNameChanged,
+                        onClearCustomFileName = viewModel::onClearCustomFileName,
+                        onResetCustomFileName = viewModel::onResetCustomFileName,
+                        onCustomCreatorChange = viewModel::onCustomCreatorChanged,
+                        onClearCustomCreator = viewModel::onClearCustomCreator,
+                        onResetCustomCreator = viewModel::onResetCustomCreator,
+                        onStartDownload = viewModel::enqueueCurrentSelection,
+                        onCancelJob = viewModel::cancelJob,
+                        onRetryJob = viewModel::retryJob,
+                        onRemoveJob = viewModel::removeJob,
+                        onOpenMedia = { job -> viewModel.openDownloadedMedia(this@MainActivity, job) },
+                        onToggleTheme = viewModel::onToggleTheme,
+                        onUpdateEngine = viewModel::updateExtractorEngine,
+                        onDismissBanner = viewModel::dismissBanner
+                    )
+
+                    AnimatedVisibility(
+                        visible = showSplash,
+                        enter = fadeIn(tween(120)),
+                        exit = fadeOut(tween(320))
+                    ) {
+                        GrabOxSplashOverlay(onFinished = { showSplash = false })
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(intent: Intent?): Boolean {
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+            viewModel.onExternalSharedText(sharedText)
+            return true
+        }
+        return false
+    }
+
+    private fun requestNecessaryRuntimePermissions() {
+        val needed = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                needed.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+        }
+        if (needed.isNotEmpty()) {
+            requestPermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+}

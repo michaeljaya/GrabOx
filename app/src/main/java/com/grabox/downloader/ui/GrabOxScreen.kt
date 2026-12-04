@@ -1,5 +1,7 @@
 package com.grabox.downloader.ui
 
+import android.content.pm.PackageManager
+import android.os.Build
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
@@ -442,12 +444,25 @@ fun GrabOxScreen(
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.textPrimary
                     )
+                    val appContext = LocalContext.current
+                    val appVersionName = remember(appContext) {
+                        runCatching {
+                            val pm = appContext.packageManager
+                            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                pm.getPackageInfo(appContext.packageName, PackageManager.PackageInfoFlags.of(0))
+                            } else {
+                                @Suppress("DEPRECATION")
+                                pm.getPackageInfo(appContext.packageName, 0)
+                            }
+                            info.versionName?.takeIf { it.isNotBlank() }
+                        }.getOrNull() ?: BuildConfig.VERSION_NAME
+                    }
                     Surface(
                         color = colors.accentTint,
                         shape = CircleShape
                     ) {
                         Text(
-                            text = "v${BuildConfig.VERSION_NAME}",
+                            text = "v$appVersionName",
                             style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                             fontWeight = FontWeight.SemiBold,
                             color = colors.onAccentTint,

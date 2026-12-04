@@ -60,56 +60,96 @@ class YoutubeDlMediaEngine(
                 }
             }
 
-            var usedFastAndroidVr = false
-            val response = if (platform == PlatformSource.YOUTUBE) {
+            val (preview, jsonPayload) = if (platform == PlatformSource.YOUTUBE) {
                 try {
-                    // android_vr skips slow QuickJS nsig evaluation for faster preview metadata
-                    executeMetadataRequest(canonicalUrl, platform, useFastAndroidVr = true).also {
-                        usedFastAndroidVr = true
+                    // visionos/android_sdkless skip slow QuickJS challenges while keeping HD-4K streams
+                    val fastResult = fetchAndParsePreview(
+                        canonicalUrl = canonicalUrl,
+                        platform = platform,
+                        youtubePlayerClient = FAST_YOUTUBE_CLIENTS,
+                        retries = 1,
+                        socketTimeoutSeconds = 12
+                    )
+                    if (shouldRetryYoutubeWithDefaultClients(platform, fastResult.first.videoQualities)) {
+                        runCatching {
+                            pickRicherPreviewResult(fastResult, fetchDefaultPreview(canonicalUrl, platform))
+                        }.getOrElse { fallbackErr ->
+                            if (fallbackErr is InterruptedException) throw fallbackErr
+                            fastResult
+                        }
+                    } else {
+                        fastResult
                     }
                 } catch (firstErr: Throwable) {
                     if (firstErr is InterruptedException) throw firstErr
-                    executeMetadataRequest(canonicalUrl, platform, useFastAndroidVr = false)
+                    fetchDefaultPreview(canonicalUrl, platform)
                 }
             } else {
-                executeMetadataRequest(canonicalUrl, platform, useFastAndroidVr = false)
+                fetchDefaultPreview(canonicalUrl, platform)
             }
 
-            val rawOut = response.out.trim()
-            val jsonStart = rawOut.indexOf('{')
-            if (jsonStart < 0) {
-                throw IOException(response.err.ifBlank { "Metadata JSON kosong dari extractor." })
-            }
-            val jsonPayload = rawOut.substring(jsonStart)
-            val root = JSONObject(jsonPayload)
-            val preview = parseJsonToPreview(root, canonicalUrl, platform)
-
-            // Only reuse cached info.json for downloads when extracted with default player clients
-            val infoFile = if (!usedFastAndroidVr) writeMetaCacheFile(canonicalUrl, jsonPayload) else null
+            val infoFile = writeMetaCacheFile(canonicalUrl, jsonPayload)
             val readyPreview = preview.copy(cachedInfoJsonPath = infoFile?.absolutePath)
             sessionPreviewCache[canonicalUrl] = System.currentTimeMillis() to readyPreview
             readyPreview
         }
     }
 
+    private fun fetchDefaultPreview(
+        canonicalUrl: String,
+        platform: PlatformSource
+    ): Pair<MediaPreview, String> = fetchAndParsePreview(
+        canonicalUrl = canonicalUrl,
+        platform = platform,
+        youtubePlayerClient = null,
+        retries = 2,
+        socketTimeoutSeconds = 16
+    )
+
+    private fun fetchAndParsePreview(
+        canonicalUrl: String,
+        platform: PlatformSource,
+        youtubePlayerClient: String?,
+        retries: Int,
+        socketTimeoutSeconds: Int
+    ): Pair<MediaPreview, String> {
+        val response = executeMetadataRequest(
+            canonicalUrl = canonicalUrl,
+            platform = platform,
+            youtubePlayerClient = youtubePlayerClient,
+            retries = retries,
+            socketTimeoutSeconds = socketTimeoutSeconds
+        )
+        val rawOut = response.out.trim()
+        val jsonStart = rawOut.indexOf('{')
+        if (jsonStart < 0) {
+            throw IOException(response.err.ifBlank { "Metadata JSON kosong dari extractor." })
+        }
+        val jsonPayload = rawOut.substring(jsonStart)
+        val root = JSONObject(jsonPayload)
+        return parseJsonToPreview(root, canonicalUrl, platform) to jsonPayload
+    }
+
     private fun executeMetadataRequest(
         canonicalUrl: String,
         platform: PlatformSource,
-        useFastAndroidVr: Boolean
+        youtubePlayerClient: String?,
+        retries: Int,
+        socketTimeoutSeconds: Int
     ): com.yausername.youtubedl_android.YoutubeDLResponse {
         val request = YoutubeDLRequest(canonicalUrl).apply {
             addOption("--dump-single-json")
             addOption("--no-warnings")
             addOption("--skip-download")
             addOption("--no-exec")
-            addOption("--retries", if (useFastAndroidVr) 1 else 2)
+            addOption("--retries", retries)
             if (platform == PlatformSource.YOUTUBE || platform == PlatformSource.TIKTOK) {
                 addOption("--no-playlist")
             }
-            if (platform == PlatformSource.YOUTUBE && useFastAndroidVr) {
-                addOption("--extractor-args", "youtube:player_client=android_vr")
+            if (platform == PlatformSource.YOUTUBE && !youtubePlayerClient.isNullOrBlank()) {
+                addOption("--extractor-args", "youtube:player_client=$youtubePlayerClient")
             }
-            addOption("--socket-timeout", if (useFastAndroidVr) 10 else 16)
+            addOption("--socket-timeout", socketTimeoutSeconds)
         }
         return engineLock.read {
             YoutubeDL.getInstance().execute(request, "meta_${System.currentTimeMillis()}")
@@ -318,7 +358,7 @@ class YoutubeDlMediaEngine(
                 addOption("--http-chunk-size", "10M")
             }
             if (useYoutubeAltClient && infoJsonPath == null) {
-                addOption("--extractor-args", "youtube:player_client=web_safari,mweb,tv")
+                addOption("--extractor-args", "youtube:player_client=$ALT_YOUTUBE_CLIENTS")
             }
             addOption("--socket-timeout", 20)
             addOption("--retries", 3)
@@ -577,7 +617,8 @@ class YoutubeDlMediaEngine(
             val height: Int,
             var maxFps: Int = 0,
             var hasNativeH264: Boolean = false,
-            var bestVideoBytes: Long? = null,
+            var bestExactVideoBytes: Long? = null,
+            var bestApproxVideoBytes: Long? = null,
             var bestAudioBytes: Long? = null
         )
 
@@ -591,8 +632,9 @@ class YoutubeDlMediaEngine(
             val acodec = f.optString("acodec", "none")
             val ext = f.optString("ext", "")
             val formatId = f.optString("format_id", "")
-            val size = f.optLong("filesize", 0L).takeIf { it > 0L }
-                ?: f.optLong("filesize_approx", 0L).takeIf { it > 0L }
+            val exactSize = f.optLong("filesize", 0L).takeIf { it > 0L }
+            val approxSize = f.optLong("filesize_approx", 0L).takeIf { it > 0L }
+            val size = exactSize ?: approxSize
 
             if (vcodec == "none" && acodec != "none") {
                 if (size != null && (bestAudioFallbackBytes == null || size > bestAudioFallbackBytes!!)) {
@@ -619,8 +661,10 @@ class YoutubeDlMediaEngine(
             ) {
                 agg.hasNativeH264 = true
             }
-            if (size != null && (agg.bestVideoBytes == null || size > agg.bestVideoBytes!!)) {
-                agg.bestVideoBytes = size
+            if (exactSize != null && (agg.bestExactVideoBytes == null || exactSize > agg.bestExactVideoBytes!!)) {
+                agg.bestExactVideoBytes = exactSize
+            } else if (approxSize != null && (agg.bestApproxVideoBytes == null || approxSize > agg.bestApproxVideoBytes!!)) {
+                agg.bestApproxVideoBytes = approxSize
             }
             if (acodec != "none" && size != null) {
                 agg.bestAudioBytes = 0L
@@ -649,7 +693,8 @@ class YoutubeDlMediaEngine(
                 }
             }
 
-            val totalEstimated = agg.bestVideoBytes?.let { v ->
+            val resolvedVideoBytes = agg.bestExactVideoBytes ?: agg.bestApproxVideoBytes
+            val totalEstimated = resolvedVideoBytes?.let { v ->
                 v + (agg.bestAudioBytes ?: bestAudioFallbackBytes ?: 0L)
             }
 
@@ -697,11 +742,38 @@ class YoutubeDlMediaEngine(
         }.getOrNull()
     }
 
-    private companion object {
+    internal companion object {
         const val INFO_CACHE_MAX_AGE_MS = 20L * 60L * 1000L
         const val SESSION_PREVIEW_CACHE_MS = 5L * 60L * 1000L
         const val AUTO_UPDATE_INTERVAL_MS = 6L * 60L * 60L * 1000L
         const val ENGINE_PREFS = "grabox_engine_prefs"
         const val KEY_LAST_AUTO_UPDATE_MS = "last_auto_update_check_ms"
+        const val MIN_EXPECTED_YOUTUBE_HD_HEIGHT = 360
+        const val FAST_YOUTUBE_CLIENTS = "visionos,android_sdkless"
+        const val ALT_YOUTUBE_CLIENTS = "visionos,android_sdkless,tv_samsung,web_safari"
+
+        internal fun shouldRetryYoutubeWithDefaultClients(
+            platform: PlatformSource,
+            qualities: List<VideoQualityOption>
+        ): Boolean {
+            if (platform != PlatformSource.YOUTUBE) return false
+            val maxHeight = qualities.maxOfOrNull { it.height } ?: 0
+            return maxHeight <= MIN_EXPECTED_YOUTUBE_HD_HEIGHT
+        }
+
+        internal fun <T> pickRicherPreviewResult(
+            primary: Pair<MediaPreview, T>,
+            fallback: Pair<MediaPreview, T>
+        ): Pair<MediaPreview, T> {
+            val primaryMax = primary.first.videoQualities.maxOfOrNull { it.height } ?: 0
+            val fallbackMax = fallback.first.videoQualities.maxOfOrNull { it.height } ?: 0
+            return if (fallbackMax > primaryMax ||
+                (fallbackMax == primaryMax && fallback.first.videoQualities.size > primary.first.videoQualities.size)
+            ) {
+                fallback
+            } else {
+                primary
+            }
+        }
     }
 }

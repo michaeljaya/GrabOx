@@ -358,7 +358,11 @@ class GrabOxViewModel(
         )
         val effectiveCreator = customCreatorField.text.trim()
         val targetThumb = activeClip?.thumbnailUrl ?: preview.thumbnailUrl
-        val targetIndex = if (preview.isCarousel) preview.selectedClipIndex + 1 else null
+        val targetIndex = if (preview.isCarousel) {
+            activeClip?.index ?: (preview.selectedClipIndex + 1)
+        } else {
+            null
+        }
 
         val format = ready.selectedFormat
         val selectedQuality = ready.selectedVideoQuality

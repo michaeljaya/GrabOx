@@ -7,6 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 
 class YoutubeDlMediaEngineTest {
 
@@ -87,5 +88,157 @@ class YoutubeDlMediaEngineTest {
         assertFalse(YoutubeDlMediaEngine.ALT_YOUTUBE_CLIENTS.contains("android_vr"))
         assertTrue(YoutubeDlMediaEngine.ALT_YOUTUBE_CLIENTS.contains("visionos"))
         assertTrue(YoutubeDlMediaEngine.ALT_YOUTUBE_CLIENTS.contains("tv_samsung"))
+    }
+
+    private fun buildSyntheticJpeg(
+        sofMarker: Int,
+        width: Int,
+        height: Int,
+        chromaFactors: IntArray
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(0xFF)
+        out.write(0xD8)
+        out.write(0xFF)
+        out.write(sofMarker)
+        val segLen = 2 + 1 + 2 + 2 + 1 + 3 * chromaFactors.size
+        out.write((segLen shr 8) and 0xFF)
+        out.write(segLen and 0xFF)
+        out.write(8)
+        out.write((height shr 8) and 0xFF)
+        out.write(height and 0xFF)
+        out.write((width shr 8) and 0xFF)
+        out.write(width and 0xFF)
+        out.write(chromaFactors.size)
+        chromaFactors.forEachIndexed { idx, sf ->
+            out.write(idx + 1)
+            out.write(sf)
+            out.write(0)
+        }
+        out.write(0xFF)
+        out.write(0xDA)
+        out.write(0xFF)
+        out.write(0xD9)
+        return out.toByteArray()
+    }
+
+    private fun buildSyntheticId3WithApic(
+        verMajor: Int = 3,
+        mime: String = "image/jpeg",
+        picType: Int = 3,
+        imgBytes: ByteArray?
+    ): ByteArray {
+        val frames = ByteArrayOutputStream()
+        if (imgBytes != null) {
+            val payload = ByteArrayOutputStream()
+            payload.write(0)
+            payload.write(mime.toByteArray(Charsets.US_ASCII))
+            payload.write(0)
+            payload.write(picType)
+            payload.write("Album cover".toByteArray(Charsets.US_ASCII))
+            payload.write(0)
+            payload.write(imgBytes)
+            val payloadBytes = payload.toByteArray()
+            frames.write("APIC".toByteArray(Charsets.US_ASCII))
+            val sz = payloadBytes.size
+            if (verMajor == 4) {
+                frames.write((sz shr 21) and 0x7F)
+                frames.write((sz shr 14) and 0x7F)
+                frames.write((sz shr 7) and 0x7F)
+                frames.write(sz and 0x7F)
+            } else {
+                frames.write((sz shr 24) and 0xFF)
+                frames.write((sz shr 16) and 0xFF)
+                frames.write((sz shr 8) and 0xFF)
+                frames.write(sz and 0xFF)
+            }
+            frames.write(0)
+            frames.write(0)
+            frames.write(payloadBytes)
+        } else {
+            frames.write("TIT2".toByteArray(Charsets.US_ASCII))
+            val text = byteArrayOf(0, 'A'.code.toByte(), 0)
+            frames.write(0); frames.write(0); frames.write(0); frames.write(text.size)
+            frames.write(0); frames.write(0)
+            frames.write(text)
+        }
+        val frameBytes = frames.toByteArray()
+        val tagSize = frameBytes.size
+        val out = ByteArrayOutputStream()
+        out.write("ID3".toByteArray(Charsets.US_ASCII))
+        out.write(verMajor)
+        out.write(0)
+        out.write(0)
+        out.write((tagSize shr 21) and 0x7F)
+        out.write((tagSize shr 14) and 0x7F)
+        out.write((tagSize shr 7) and 0x7F)
+        out.write(tagSize and 0x7F)
+        out.write(frameBytes)
+        return out.toByteArray()
+    }
+
+    @Test
+    fun `detects missing, valid baseline 420, and non-compliant mp3 cover art`() {
+        val noApic = buildSyntheticId3WithApic(imgBytes = null)
+        assertEquals(
+            YoutubeDlMediaEngine.Mp3CoverStatus.MISSING,
+            YoutubeDlMediaEngine.inspectMp3CoverBytes(noApic)
+        )
+
+        val validJpeg = buildSyntheticJpeg(0xC0, 720, 405, intArrayOf(0x22, 0x11, 0x11))
+        val validMp3 = buildSyntheticId3WithApic(verMajor = 3, mime = "image/jpeg", picType = 3, imgBytes = validJpeg)
+        assertEquals(
+            YoutubeDlMediaEngine.Mp3CoverStatus.VALID_BASELINE_JPEG,
+            YoutubeDlMediaEngine.inspectMp3CoverBytes(validMp3)
+        )
+
+        val progressiveJpeg = buildSyntheticJpeg(0xC2, 720, 405, intArrayOf(0x22, 0x11, 0x11))
+        assertEquals(
+            YoutubeDlMediaEngine.Mp3CoverStatus.NEEDS_NORMALIZATION,
+            YoutubeDlMediaEngine.inspectMp3CoverBytes(buildSyntheticId3WithApic(imgBytes = progressiveJpeg))
+        )
+
+        val yuv444Jpeg = buildSyntheticJpeg(0xC0, 480, 360, intArrayOf(0x11, 0x11, 0x11))
+        assertEquals(
+            YoutubeDlMediaEngine.Mp3CoverStatus.NEEDS_NORMALIZATION,
+            YoutubeDlMediaEngine.inspectMp3CoverBytes(buildSyntheticId3WithApic(imgBytes = yuv444Jpeg))
+        )
+
+        val oversizedJpeg = buildSyntheticJpeg(0xC0, 1280, 720, intArrayOf(0x22, 0x11, 0x11))
+        assertEquals(
+            YoutubeDlMediaEngine.Mp3CoverStatus.NEEDS_NORMALIZATION,
+            YoutubeDlMediaEngine.inspectMp3CoverBytes(buildSyntheticId3WithApic(imgBytes = oversizedJpeg))
+        )
+
+        val pngHeader = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        assertEquals(
+            YoutubeDlMediaEngine.Mp3CoverStatus.NEEDS_NORMALIZATION,
+            YoutubeDlMediaEngine.inspectMp3CoverBytes(buildSyntheticId3WithApic(mime = "image/png", imgBytes = pngHeader))
+        )
+
+        assertEquals(
+            YoutubeDlMediaEngine.Mp3CoverStatus.NEEDS_NORMALIZATION,
+            YoutubeDlMediaEngine.inspectMp3CoverBytes(buildSyntheticId3WithApic(verMajor = 4, imgBytes = validJpeg))
+        )
+    }
+
+    @Test
+    fun `sniffs image extensions by magic bytes and rejects non-image payloads`() {
+        assertEquals(
+            ".jpg",
+            YoutubeDlMediaEngine.sniffImageExtensionFromBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte()))
+        )
+        assertEquals(
+            ".png",
+            YoutubeDlMediaEngine.sniffImageExtensionFromBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+        )
+        assertEquals(
+            ".webp",
+            YoutubeDlMediaEngine.sniffImageExtensionFromBytes("RIFF1234WEBP".toByteArray(Charsets.US_ASCII))
+        )
+        assertEquals(
+            null,
+            YoutubeDlMediaEngine.sniffImageExtensionFromBytes("<html>403</html>".toByteArray(Charsets.US_ASCII))
+        )
     }
 }

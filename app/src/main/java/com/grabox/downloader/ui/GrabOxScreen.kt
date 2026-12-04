@@ -36,8 +36,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -133,6 +131,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.grabox.downloader.BuildConfig
 import com.grabox.downloader.R
 import com.grabox.downloader.domain.AudioBitrate
@@ -154,7 +153,7 @@ import java.util.Locale
 private val LocalImeBottomPx = compositionLocalOf { 0 }
 private val LocalViewportHeightPx = compositionLocalOf { 0 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GrabOxScreen(
     state: GrabOxUiState,
@@ -1025,7 +1024,6 @@ private fun ErrorPreviewCard(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReadyPreviewCard(
     state: PreviewPanelState.Ready,
@@ -1072,16 +1070,49 @@ private fun ReadyPreviewCard(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             if (!displayThumb.isNullOrBlank()) {
-                AsyncImage(
-                    model = displayThumb,
-                    contentDescription = "Thumbnail $displayTitle",
-                    contentScale = ContentScale.Crop,
+                val thumbContext = LocalContext.current
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(132.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(colors.surfaceMuted)
-                )
+                ) {
+                    AnimatedContent(
+                        targetState = preview.selectedClipIndex to displayThumb,
+                        contentKey = { it },
+                        transitionSpec = {
+                            val forward = targetState.first >= initialState.first
+                            val enterAnim = slideInHorizontally(
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = Spring.StiffnessMedium
+                                )
+                            ) { width -> if (forward) width / 5 else -width / 5 } +
+                                fadeIn(tween(240)) +
+                                scaleIn(initialScale = 0.96f, animationSpec = tween(240))
+                            val exitAnim = slideOutHorizontally(
+                                animationSpec = tween(200)
+                            ) { width -> if (forward) -width / 5 else width / 5 } +
+                                fadeOut(tween(180))
+                            (enterAnim togetherWith exitAnim).using(
+                                SizeTransform(clip = true)
+                            )
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                        label = "clipThumbTransition"
+                    ) { (_, thumbUrl) ->
+                        AsyncImage(
+                            model = ImageRequest.Builder(thumbContext)
+                                .data(thumbUrl)
+                                .crossfade(220)
+                                .build(),
+                            contentDescription = "Thumbnail $displayTitle",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -1116,17 +1147,31 @@ private fun ReadyPreviewCard(
                         style = MaterialTheme.typography.labelLarge,
                         color = colors.textPrimary
                     )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        preview.carouselClips.forEachIndexed { idx, _ ->
-                            ChoiceChipPill(
-                                label = "Klip ${idx + 1}",
-                                selected = idx == preview.selectedClipIndex,
-                                onClick = { onSelectCarouselClip(idx) }
-                            )
-                        }
+                    val clipIndices = remember(preview.carouselClips.size) {
+                        preview.carouselClips.indices.toList()
+                    }
+                    SlidingGridSelector(
+                        items = clipIndices,
+                        selectedIndex = preview.selectedClipIndex,
+                        rowHeight = 48.dp,
+                        columns = minOf(3, preview.carouselClips.size),
+                        onSelect = onSelectCarouselClip
+                    ) { clipIdx, isSelected ->
+                        val clipColor by animateColorAsState(
+                            targetValue = if (isSelected) colors.onAccent else colors.textPrimary,
+                            animationSpec = spring(
+                                dampingRatio = 0.85f,
+                                stiffness = Spring.StiffnessMediumLow
+                            ),
+                            label = "clipFg"
+                        )
+                        Text(
+                            text = "Klip ${clipIdx + 1}",
+                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                            color = clipColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -1521,22 +1566,24 @@ private fun <T> SlidingGridSelector(
     items: List<T>,
     selectedIndex: Int,
     rowHeight: Dp,
+    columns: Int = 2,
     onSelect: (T) -> Unit,
     cellContent: @Composable (item: T, selected: Boolean) -> Unit
 ) {
     if (items.isEmpty()) return
     val colors = LocalGrabOxColors.current
+    val colCount = columns.coerceAtLeast(1)
     val hGap = 8.dp
     val vGap = 8.dp
     val safeIndex = selectedIndex.coerceIn(0, items.lastIndex)
-    val selectedRow = safeIndex / 2
-    val selectedCol = safeIndex % 2
-    val rows = items.chunked(2)
+    val selectedRow = safeIndex / colCount
+    val selectedCol = safeIndex % colCount
+    val rows = items.chunked(colCount)
 
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val colWidth = (maxWidth - hGap) / 2
+        val colWidth = (maxWidth - hGap * (colCount - 1)) / colCount
         val thumbX by animateDpAsState(
-            targetValue = if (selectedCol == 1) colWidth + hGap else 0.dp,
+            targetValue = (colWidth + hGap) * selectedCol,
             animationSpec = spring(
                 dampingRatio = 0.86f,
                 stiffness = Spring.StiffnessMediumLow
@@ -1557,12 +1604,12 @@ private fun <T> SlidingGridSelector(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(vGap)
         ) {
-            rows.forEach { pair ->
+            rows.forEach { rowItems ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(hGap)
                 ) {
-                    pair.forEach { _ ->
+                    rowItems.forEach { _ ->
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -1571,7 +1618,7 @@ private fun <T> SlidingGridSelector(
                                 .background(colors.surfaceMuted)
                         )
                     }
-                    if (pair.size == 1) {
+                    repeat(colCount - rowItems.size) {
                         Spacer(modifier = Modifier.weight(1f))
                     }
                 }
@@ -1593,15 +1640,15 @@ private fun <T> SlidingGridSelector(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(vGap)
         ) {
-            rows.forEachIndexed { rowIdx, pair ->
+            rows.forEachIndexed { rowIdx, rowItems ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(hGap)
                 ) {
-                    pair.forEachIndexed { colIdx, item ->
-                        val itemIndex = rowIdx * 2 + colIdx
+                    rowItems.forEachIndexed { colIdx, item ->
+                        val itemIndex = rowIdx * colCount + colIdx
                         val isSelected = itemIndex == safeIndex
-                        val interactionSource = remember { MutableInteractionSource() }
+                        val interactionSource = remember(itemIndex) { MutableInteractionSource() }
                         val isPressed by interactionSource.collectIsPressedAsState()
                         val pressAlpha by animateFloatAsState(
                             targetValue = if (isPressed && !isSelected) 0.65f else 1f,
@@ -1627,7 +1674,7 @@ private fun <T> SlidingGridSelector(
                             cellContent(item, isSelected)
                         }
                     }
-                    if (pair.size == 1) {
+                    repeat(colCount - rowItems.size) {
                         Spacer(modifier = Modifier.weight(1f))
                     }
                 }
@@ -1737,59 +1784,6 @@ private fun SegmentTabItem(
             style = MaterialTheme.typography.labelLarge,
             color = contentColor,
             maxLines = 1
-        )
-    }
-}
-
-@Composable
-private fun ChoiceChipPill(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val colors = LocalGrabOxColors.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.96f else 1f,
-        animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMedium),
-        label = "chipScale"
-    )
-    val bg by animateColorAsState(
-        targetValue = if (selected) colors.accentPrimary else colors.surfaceMuted,
-        animationSpec = tween(180),
-        label = "chipBg"
-    )
-    val fg by animateColorAsState(
-        targetValue = if (selected) colors.onAccent else colors.textPrimary,
-        animationSpec = tween(180),
-        label = "chipFg"
-    )
-
-    Button(
-        onClick = onClick,
-        interactionSource = interactionSource,
-        shape = RoundedCornerShape(14.dp),
-        elevation = null,
-        colors = ButtonDefaults.buttonColors(
-            containerColor = bg,
-            contentColor = fg
-        ),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        modifier = modifier
-            .heightIn(min = 48.dp)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-            color = fg,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
         )
     }
 }

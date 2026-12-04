@@ -83,15 +83,18 @@ object MediaStoreSaver {
                 else -> "${stem}_${System.currentTimeMillis() % 100000}$ext"
             }
             val values = ContentValues().apply {
+                val resolvedTitle = mediaTitle.ifBlank { stem }
                 put(MediaStore.MediaColumns.DISPLAY_NAME, chosenName)
                 put(MediaStore.MediaColumns.MIME_TYPE, outputFormat.mimeType)
-                if (mediaTitle.isNotBlank()) {
-                    put(MediaStore.MediaColumns.TITLE, mediaTitle)
+                if (resolvedTitle.isNotBlank()) {
+                    put(MediaStore.MediaColumns.TITLE, resolvedTitle)
                 }
                 if (outputFormat == OutputFormat.MP3) {
                     if (mediaArtist.isNotBlank()) {
                         put(MediaStore.Audio.AudioColumns.ARTIST, mediaArtist)
                     }
+                    put(MediaStore.Audio.AudioColumns.ALBUM, resolvedTitle)
+                    put(MediaStore.Audio.AudioColumns.IS_MUSIC, 1)
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && mediaArtist.isNotBlank()) {
                     put(MediaStore.MediaColumns.ARTIST, mediaArtist)
                 }
@@ -119,6 +122,7 @@ object MediaStoreSaver {
                     put(MediaStore.MediaColumns.IS_PENDING, 0)
                 }
                 resolver.update(resolvedUri, publishValues, null, null)
+                triggerMediaScanForPublishedUri(context, resolvedUri, outputFormat, relativeFolder, chosenName)
             }
 
             return SavedMediaResult(
@@ -179,5 +183,38 @@ object MediaStoreSaver {
             index++
         }
         return candidate
+    }
+
+    @Suppress("DEPRECATION")
+    private fun triggerMediaScanForPublishedUri(
+        context: Context,
+        contentUri: Uri,
+        outputFormat: OutputFormat,
+        relativeFolder: String,
+        fileName: String
+    ) {
+        val queriedPath = runCatching {
+            context.contentResolver.query(
+                contentUri,
+                arrayOf(MediaStore.MediaColumns.DATA),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()
+
+        val fallbackFile = File(Environment.getExternalStoragePublicDirectory(relativeFolder), fileName)
+        val scanPath = queriedPath?.takeIf { it.isNotBlank() && File(it).exists() }
+            ?: fallbackFile.takeIf { it.exists() }?.absolutePath
+            ?: return
+
+        MediaScannerConnection.scanFile(
+            context,
+            arrayOf(scanPath),
+            arrayOf(outputFormat.mimeType),
+            null
+        )
     }
 }

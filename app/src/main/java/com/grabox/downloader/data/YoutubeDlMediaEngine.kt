@@ -16,8 +16,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantReadWriteLock
@@ -258,9 +261,16 @@ class YoutubeDlMediaEngine(
                 title = job.title,
                 artist = job.creator,
                 outputFormat = job.outputFormat,
+                thumbnailUrl = job.thumbnailUrl,
                 workDir = workDir
             )
         }
+    }
+
+    internal enum class Mp3CoverStatus {
+        MISSING,
+        NEEDS_NORMALIZATION,
+        VALID_BASELINE_JPEG
     }
 
     private fun applyCustomMetadataTags(
@@ -268,6 +278,7 @@ class YoutubeDlMediaEngine(
         title: String,
         artist: String,
         outputFormat: OutputFormat,
+        thumbnailUrl: String?,
         workDir: File
     ): File {
         val ffmpegBin = File(appContext.applicationInfo.nativeLibraryDir, "libffmpeg.so")
@@ -280,30 +291,193 @@ class YoutubeDlMediaEngine(
             File(packagesDir, "aria2c/usr/lib")
         ).joinToString(":") { it.absolutePath }
 
-        val taggedFile = File(workDir, "tagged_${System.currentTimeMillis()}.${outputFormat.extension}")
-        val cmd = buildList {
-            add(ffmpegBin.absolutePath)
-            add("-y")
-            add("-i")
-            add(inputFile.absolutePath)
-            add("-map")
-            add("0")
-            add("-c")
-            add("copy")
-            if (outputFormat == OutputFormat.MP3) {
-                add("-id3v2_version")
-                add("3")
+        if (outputFormat == OutputFormat.MP4) {
+            val taggedFile = File(workDir, "tagged_${System.currentTimeMillis()}.mp4")
+            val cmd = listOf(
+                ffmpegBin.absolutePath,
+                "-y",
+                "-i", inputFile.absolutePath,
+                "-map", "0",
+                "-c", "copy",
+                "-movflags", "+faststart",
+                "-metadata", "title=$title",
+                "-metadata", "artist=$artist",
+                taggedFile.absolutePath
+            )
+            return if (runFfmpegCommand(cmd, ldLibPath, taggedFile)) {
+                inputFile.delete()
+                taggedFile
             } else {
-                add("-movflags")
-                add("+faststart")
+                taggedFile.delete()
+                inputFile
             }
-            add("-metadata")
-            add("title=$title")
-            add("-metadata")
-            add("artist=$artist")
-            add(taggedFile.absolutePath)
         }
 
+        val albumTag = title.ifBlank { inputFile.nameWithoutExtension }
+        val coverStatus = inspectMp3CoverStatus(inputFile)
+        var downloadedCover: File? = null
+
+        try {
+            if (coverStatus == Mp3CoverStatus.VALID_BASELINE_JPEG) {
+                val taggedFile = File(workDir, "tagged_${System.currentTimeMillis()}.mp3")
+                val cmd = buildMp3MetadataCommand(
+                    ffmpegBin = ffmpegBin.absolutePath,
+                    inputAudio = inputFile,
+                    externalCover = null,
+                    reencodeCover = false,
+                    includeAttachedCover = true,
+                    title = title,
+                    artist = artist,
+                    album = albumTag,
+                    outputFile = taggedFile
+                )
+                if (runFfmpegCommand(cmd, ldLibPath, taggedFile)) {
+                    inputFile.delete()
+                    return taggedFile
+                }
+                taggedFile.delete()
+            }
+
+            if (coverStatus == Mp3CoverStatus.NEEDS_NORMALIZATION) {
+                val taggedFile = File(workDir, "tagged_${System.currentTimeMillis()}.mp3")
+                val cmd = buildMp3MetadataCommand(
+                    ffmpegBin = ffmpegBin.absolutePath,
+                    inputAudio = inputFile,
+                    externalCover = null,
+                    reencodeCover = true,
+                    includeAttachedCover = true,
+                    title = title,
+                    artist = artist,
+                    album = albumTag,
+                    outputFile = taggedFile
+                )
+                if (runFfmpegCommand(cmd, ldLibPath, taggedFile)) {
+                    inputFile.delete()
+                    return taggedFile
+                }
+                taggedFile.delete()
+            }
+
+            downloadedCover = downloadCoverImageToTemp(thumbnailUrl, workDir)
+            if (downloadedCover != null) {
+                val taggedFile = File(workDir, "tagged_${System.currentTimeMillis()}.mp3")
+                val cmd = buildMp3MetadataCommand(
+                    ffmpegBin = ffmpegBin.absolutePath,
+                    inputAudio = inputFile,
+                    externalCover = downloadedCover,
+                    reencodeCover = true,
+                    includeAttachedCover = true,
+                    title = title,
+                    artist = artist,
+                    album = albumTag,
+                    outputFile = taggedFile
+                )
+                if (runFfmpegCommand(cmd, ldLibPath, taggedFile)) {
+                    inputFile.delete()
+                    return taggedFile
+                }
+                taggedFile.delete()
+            }
+
+            // Final audio-only metadata tag pass when no valid cover source succeeded
+            val taggedFile = File(workDir, "tagged_${System.currentTimeMillis()}.mp3")
+            val audioOnlyCmd = buildMp3MetadataCommand(
+                ffmpegBin = ffmpegBin.absolutePath,
+                inputAudio = inputFile,
+                externalCover = null,
+                reencodeCover = false,
+                includeAttachedCover = coverStatus != Mp3CoverStatus.MISSING,
+                title = title,
+                artist = artist,
+                album = albumTag,
+                outputFile = taggedFile
+            )
+            return if (runFfmpegCommand(audioOnlyCmd, ldLibPath, taggedFile)) {
+                inputFile.delete()
+                taggedFile
+            } else {
+                taggedFile.delete()
+                inputFile
+            }
+        } finally {
+            downloadedCover?.delete()
+        }
+    }
+
+    private fun buildMp3MetadataCommand(
+        ffmpegBin: String,
+        inputAudio: File,
+        externalCover: File?,
+        reencodeCover: Boolean,
+        includeAttachedCover: Boolean,
+        title: String,
+        artist: String,
+        album: String,
+        outputFile: File
+    ): List<String> = buildList {
+        add(ffmpegBin)
+        add("-y")
+        add("-i")
+        add(inputAudio.absolutePath)
+        if (externalCover != null) {
+            add("-i")
+            add(externalCover.absolutePath)
+            add("-map")
+            add("0:a:0")
+            add("-map")
+            add("1:0")
+        } else if (includeAttachedCover) {
+            add("-map")
+            add("0:a:0")
+            add("-map")
+            add("0:v:0?")
+        } else {
+            add("-map")
+            add("0:a:0")
+        }
+        add("-c:a")
+        add("copy")
+        if (includeAttachedCover) {
+            if (reencodeCover) {
+                add("-frames:v")
+                add("1")
+                add("-c:v")
+                add("mjpeg")
+                add("-vf")
+                add("scale=w='if(gt(iw,ih),max(2,trunc(min(720,iw)/2)*2),-2)':h='if(gt(iw,ih),-2,max(2,trunc(min(720,ih)/2)*2))'")
+                add("-pix_fmt")
+                add("yuvj420p")
+                add("-q:v")
+                add("2")
+            } else {
+                add("-c:v")
+                add("copy")
+            }
+            add("-disposition:v:0")
+            add("attached_pic")
+            add("-metadata:s:v:0")
+            add("title=Album cover")
+            add("-metadata:s:v:0")
+            add("comment=Cover (front)")
+        }
+        add("-id3v2_version")
+        add("3")
+        add("-write_id3v1")
+        add("1")
+        add("-metadata")
+        add("title=$title")
+        add("-metadata")
+        add("artist=$artist")
+        add("-metadata")
+        add("album=$album")
+        add(outputFile.absolutePath)
+    }
+
+    private fun runFfmpegCommand(
+        cmd: List<String>,
+        ldLibPath: String,
+        expectedOutput: File
+    ): Boolean {
         return runCatching {
             val process = ProcessBuilder(cmd).apply {
                 environment()["LD_LIBRARY_PATH"] = ldLibPath
@@ -311,17 +485,97 @@ class YoutubeDlMediaEngine(
             }.start()
             process.inputStream.bufferedReader().readText()
             val exitCode = process.waitFor()
-            if (exitCode == 0 && taggedFile.exists() && taggedFile.length() > 0L) {
-                inputFile.delete()
-                taggedFile
-            } else {
-                taggedFile.delete()
-                inputFile
+            exitCode == 0 && expectedOutput.exists() && expectedOutput.length() > 0L
+        }.getOrDefault(false)
+    }
+
+    private fun downloadCoverImageToTemp(urlString: String?, workDir: File): File? {
+        val initialUrl = urlString?.takeIf { it.startsWith("https://") } ?: return null
+        val rawFile = File(workDir, "cover_dl_${System.currentTimeMillis()}.tmp")
+        return runCatching {
+            var currentUrl: String = initialUrl
+            var connection: HttpURLConnection? = null
+            try {
+                repeat(4) { hop ->
+                    if (!currentUrl.startsWith("https://")) return@runCatching null
+                    val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        connectTimeout = 10_000
+                        readTimeout = 10_000
+                        setRequestProperty("User-Agent", "Mozilla/5.0")
+                    }
+                    connection = conn
+                    val code = conn.responseCode
+                    if (code in 300..399 && hop < 3) {
+                        val nextLoc = conn.getHeaderField("Location").orEmpty()
+                        conn.disconnect()
+                        if (nextLoc.isBlank()) return@runCatching null
+                        currentUrl = URL(URL(currentUrl), nextLoc).toString()
+                    } else if (code in 200..299) {
+                        BufferedInputStream(conn.inputStream).use { input ->
+                            rawFile.outputStream().use { out ->
+                                val buf = ByteArray(16 * 1024)
+                                var total = 0L
+                                while (true) {
+                                    val read = input.read(buf)
+                                    if (read <= 0) break
+                                    total += read
+                                    if (total > MAX_COVER_DOWNLOAD_BYTES) {
+                                        throw IOException("Cover thumbnail terlalu besar.")
+                                    }
+                                    out.write(buf, 0, read)
+                                }
+                            }
+                        }
+                        if (!rawFile.exists() || rawFile.length() == 0L) {
+                            rawFile.delete()
+                            return@runCatching null
+                        }
+                        val header = ByteArray(12)
+                        val headerRead = rawFile.inputStream().use { it.read(header) }
+                        val ext = sniffImageExtensionFromBytes(header, headerRead)
+                        if (ext == null) {
+                            rawFile.delete()
+                            return@runCatching null
+                        }
+                        val taggedCover = File(workDir, "cover_dl_${System.currentTimeMillis()}$ext")
+                        return@runCatching if (rawFile.renameTo(taggedCover)) taggedCover else rawFile
+                    } else {
+                        return@runCatching null
+                    }
+                }
+                null
+            } finally {
+                connection?.disconnect()
             }
-        }.getOrElse {
-            taggedFile.delete()
-            inputFile
-        }
+        }.onFailure {
+            rawFile.delete()
+        }.getOrNull()
+    }
+
+    private fun inspectMp3CoverStatus(mp3File: File): Mp3CoverStatus {
+        if (!mp3File.exists() || mp3File.length() < 10L) return Mp3CoverStatus.MISSING
+        return runCatching {
+            mp3File.inputStream().use { input ->
+                val header = ByteArray(10)
+                if (input.read(header) < 10) return@use Mp3CoverStatus.MISSING
+                if (header[0] != 'I'.code.toByte() || header[1] != 'D'.code.toByte() || header[2] != '3'.code.toByte()) {
+                    return@use Mp3CoverStatus.MISSING
+                }
+                val tagSize = decodeSynchsafeInt(header, 6)
+                val totalToRead = minOf(tagSize.toLong() + 10L, MAX_ID3_INSPECT_BYTES.toLong()).toInt()
+                if (totalToRead <= 10) return@use Mp3CoverStatus.MISSING
+                val full = ByteArray(totalToRead)
+                System.arraycopy(header, 0, full, 0, 10)
+                var offset = 10
+                while (offset < totalToRead) {
+                    val r = input.read(full, offset, totalToRead - offset)
+                    if (r <= 0) break
+                    offset += r
+                }
+                inspectMp3CoverBytes(full.copyOf(offset))
+            }
+        }.getOrDefault(Mp3CoverStatus.MISSING)
     }
 
     private fun cleanWorkDirExcept(workDir: File) {
@@ -751,6 +1005,178 @@ class YoutubeDlMediaEngine(
         const val MIN_EXPECTED_YOUTUBE_HD_HEIGHT = 360
         const val FAST_YOUTUBE_CLIENTS = "visionos,android_sdkless"
         const val ALT_YOUTUBE_CLIENTS = "visionos,android_sdkless,tv_samsung,web_safari"
+        const val MAX_COVER_DIMENSION = 800
+        const val MAX_COVER_BYTES = 307_200
+        const val MAX_COVER_DOWNLOAD_BYTES = 5L * 1024L * 1024L
+        const val MAX_ID3_INSPECT_BYTES = 5 * 1024 * 1024
+
+        internal fun sniffImageExtensionFromBytes(header: ByteArray, length: Int = header.size): String? {
+            if (length >= 3 &&
+                header[0] == 0xFF.toByte() &&
+                header[1] == 0xD8.toByte() &&
+                header[2] == 0xFF.toByte()
+            ) {
+                return ".jpg"
+            }
+            if (length >= 8 &&
+                header[0] == 0x89.toByte() &&
+                header[1] == 0x50.toByte() &&
+                header[2] == 0x4E.toByte() &&
+                header[3] == 0x47.toByte()
+            ) {
+                return ".png"
+            }
+            if (length >= 12 &&
+                String(header, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+                String(header, 8, 4, Charsets.US_ASCII) == "WEBP"
+            ) {
+                return ".webp"
+            }
+            return null
+        }
+
+        internal fun decodeSynchsafeInt(bytes: ByteArray, offset: Int): Int {
+            return ((bytes[offset].toInt() and 0x7F) shl 21) or
+                ((bytes[offset + 1].toInt() and 0x7F) shl 14) or
+                ((bytes[offset + 2].toInt() and 0x7F) shl 7) or
+                (bytes[offset + 3].toInt() and 0x7F)
+        }
+
+        internal fun inspectMp3CoverBytes(data: ByteArray): Mp3CoverStatus {
+            if (data.size < 10) return Mp3CoverStatus.MISSING
+            if (data[0] != 'I'.code.toByte() || data[1] != 'D'.code.toByte() || data[2] != '3'.code.toByte()) {
+                return Mp3CoverStatus.MISSING
+            }
+            val verMajor = data[3].toInt() and 0xFF
+            if (verMajor !in 2..4) return Mp3CoverStatus.MISSING
+            val tagSize = decodeSynchsafeInt(data, 6)
+            val end = minOf(data.size, 10 + tagSize)
+            if (verMajor == 2) {
+                var p = 10
+                while (p + 6 <= end) {
+                    if (data[p] == 0.toByte()) break
+                    val fid = String(data, p, 3, Charsets.US_ASCII)
+                    val fsz = ((data[p + 3].toInt() and 0xFF) shl 16) or
+                        ((data[p + 4].toInt() and 0xFF) shl 8) or
+                        (data[p + 5].toInt() and 0xFF)
+                    if (fsz <= 0 || p + 6 + fsz > end) break
+                    if (fid == "PIC") return Mp3CoverStatus.NEEDS_NORMALIZATION
+                    p += 6 + fsz
+                }
+                return Mp3CoverStatus.MISSING
+            }
+
+            var pos = 10
+            var foundAnyApic = false
+            while (pos + 10 <= end) {
+                if (data[pos] == 0.toByte()) break
+                val frameId = String(data, pos, 4, Charsets.US_ASCII)
+                val frameSize = if (verMajor == 4) {
+                    decodeSynchsafeInt(data, pos + 4)
+                } else {
+                    ((data[pos + 4].toInt() and 0xFF) shl 24) or
+                        ((data[pos + 5].toInt() and 0xFF) shl 16) or
+                        ((data[pos + 6].toInt() and 0xFF) shl 8) or
+                        (data[pos + 7].toInt() and 0xFF)
+                }
+                if (frameSize <= 0 || pos + 10 + frameSize > end) break
+
+                if (frameId == "APIC") {
+                    val payloadStart = pos + 10
+                    val payloadEnd = payloadStart + frameSize
+                    if (frameSize < 6) {
+                        foundAnyApic = true
+                    } else {
+                        val enc = data[payloadStart].toInt() and 0xFF
+                        var mimeEnd = payloadStart + 1
+                        while (mimeEnd < payloadEnd && data[mimeEnd] != 0.toByte()) mimeEnd++
+                        if (mimeEnd + 1 < payloadEnd) {
+                            val mime = String(data, payloadStart + 1, mimeEnd - (payloadStart + 1), Charsets.US_ASCII).lowercase()
+                            val picType = data[mimeEnd + 1].toInt() and 0xFF
+                            val descStart = mimeEnd + 2
+                            val imgStart = findDescriptionEnd(data, descStart, payloadEnd, utf16 = enc == 1 || enc == 2)
+                            val imgLen = if (imgStart in descStart..payloadEnd) payloadEnd - imgStart else 0
+                            if (imgLen >= 4) {
+                                val isJpegMime = mime.isEmpty() || mime.contains("jpeg") || mime.contains("jpg")
+                                if (verMajor == 3 &&
+                                    picType == 3 &&
+                                    isJpegMime &&
+                                    imgLen <= MAX_COVER_BYTES &&
+                                    isBaseline420Jpeg(data, imgStart, imgLen)
+                                ) {
+                                    return Mp3CoverStatus.VALID_BASELINE_JPEG
+                                }
+                                foundAnyApic = true
+                            }
+                        } else {
+                            foundAnyApic = true
+                        }
+                    }
+                }
+                pos += 10 + frameSize
+            }
+            return if (foundAnyApic) Mp3CoverStatus.NEEDS_NORMALIZATION else Mp3CoverStatus.MISSING
+        }
+
+        private fun findDescriptionEnd(data: ByteArray, start: Int, end: Int, utf16: Boolean): Int {
+            if (start >= end) return -1
+            if (!utf16) {
+                var idx = start
+                while (idx < end) {
+                    if (data[idx] == 0.toByte()) return idx + 1
+                    idx++
+                }
+                return -1
+            }
+            var idx = start
+            while (idx + 1 < end) {
+                if (data[idx] == 0.toByte() && data[idx + 1] == 0.toByte()) return idx + 2
+                idx += 2
+            }
+            return -1
+        }
+
+        internal fun isBaseline420Jpeg(data: ByteArray, start: Int, length: Int): Boolean {
+            val end = start + length
+            if (length < 4 || end > data.size) return false
+            if (data[start] != 0xFF.toByte() || data[start + 1] != 0xD8.toByte()) return false
+            var j = start + 2
+            while (j + 1 < end) {
+                if ((data[j].toInt() and 0xFF) != 0xFF) return false
+                while (j + 1 < end && (data[j + 1].toInt() and 0xFF) == 0xFF) j++
+                if (j + 1 >= end) return false
+                val marker = data[j + 1].toInt() and 0xFF
+                if (marker == 0x00 || marker == 0x01 || marker == 0xD8 || marker in 0xD0..0xD7) {
+                    j += 2
+                    continue
+                }
+                if (marker == 0xD9 || marker == 0xDA) return false
+                if (j + 3 >= end) return false
+                val segLen = ((data[j + 2].toInt() and 0xFF) shl 8) or (data[j + 3].toInt() and 0xFF)
+                if (segLen < 2 || j + 2 + segLen > end) return false
+
+                if (marker in 0xC0..0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) {
+                    if (marker != 0xC0 || j + 10 > end) return false
+                    val height = ((data[j + 5].toInt() and 0xFF) shl 8) or (data[j + 6].toInt() and 0xFF)
+                    val width = ((data[j + 7].toInt() and 0xFF) shl 8) or (data[j + 8].toInt() and 0xFF)
+                    val comps = data[j + 9].toInt() and 0xFF
+                    if (width !in 1..MAX_COVER_DIMENSION || height !in 1..MAX_COVER_DIMENSION) return false
+                    return when (comps) {
+                        1 -> true
+                        3 -> {
+                            if (j + 19 > end) return false
+                            val sf0 = data[j + 11].toInt() and 0xFF
+                            val sf1 = data[j + 14].toInt() and 0xFF
+                            val sf2 = data[j + 17].toInt() and 0xFF
+                            sf0 == 0x22 && sf1 == 0x11 && sf2 == 0x11
+                        }
+                        else -> false
+                    }
+                }
+                j += 2 + segLen
+            }
+            return false
+        }
 
         internal fun shouldRetryYoutubeWithDefaultClients(
             platform: PlatformSource,

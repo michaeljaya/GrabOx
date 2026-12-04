@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
@@ -22,9 +23,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -34,7 +34,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.grabox.downloader.ui.theme.LocalGrabOxColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -42,7 +41,6 @@ import kotlinx.coroutines.launch
 fun GrabOxSplashOverlay(
     onFinished: () -> Unit
 ) {
-    val colors = LocalGrabOxColors.current
     val context = LocalContext.current
 
     val reduceMotion = remember(context) {
@@ -55,7 +53,7 @@ fun GrabOxSplashOverlay(
         }.getOrDefault(false)
     }
 
-    val logoScale = remember { Animatable(if (reduceMotion) 1f else 0.78f) }
+    val logoScale = remember { Animatable(if (reduceMotion) 1f else 0.80f) }
     val logoAlpha = remember { Animatable(if (reduceMotion) 1f else 0f) }
     val textAlpha = remember { Animatable(if (reduceMotion) 1f else 0f) }
     val textOffsetY = remember { Animatable(if (reduceMotion) 0f else 18f) }
@@ -87,81 +85,97 @@ fun GrabOxSplashOverlay(
         launch {
             textOffsetY.animateTo(0f, tween(320, easing = FastOutSlowInEasing))
         }
-        delay(580)
+        delay(560)
         onFinished()
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(colors.background),
+            .background(Color(0xFF000000)),
         contentAlignment = Alignment.Center
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Canvas(
-                modifier = Modifier
-                    .size(88.dp)
-                    .graphicsLayer {
-                        scaleX = logoScale.value
-                        scaleY = logoScale.value
-                        alpha = logoAlpha.value
-                    }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.graphicsLayer {
+                    scaleX = logoScale.value
+                    scaleY = logoScale.value
+                    alpha = logoAlpha.value
+                }
             ) {
-                val stroke = 6.dp.toPx()
-                val inset = stroke / 2f
-                val corner = 20.dp.toPx()
-                drawRoundRect(
-                    color = colors.accentPrimary,
-                    topLeft = Offset(inset, inset),
-                    size = Size(size.width - stroke, size.height - stroke),
-                    cornerRadius = CornerRadius(corner, corner),
-                    style = Stroke(width = stroke)
+                Text(
+                    text = "GO",
+                    style = MaterialTheme.typography.headlineSmall.copy(
+                        fontSize = 46.sp,
+                        lineHeight = 50.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = (-1.2).sp
+                    ),
+                    color = Color(0xFF4DA3FF)
                 )
 
-                // Animated downward arrow inside the GrabOx frame
-                val progress = arrowDrop.value
-                val cx = size.width / 2f
-                val topY = size.height * 0.28f
-                val bottomY = topY + (size.height * 0.40f) * progress
-                drawLine(
-                    color = colors.textPrimary,
-                    start = Offset(cx, topY),
-                    end = Offset(cx, bottomY),
-                    strokeWidth = 5.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-                if (progress > 0.35f) {
-                    val wingProgress = ((progress - 0.35f) / 0.65f).coerceIn(0f, 1f)
-                    val wingSpan = size.width * 0.16f * wingProgress
-                    val arrowHead = Path().apply {
-                        moveTo(cx - wingSpan, bottomY - wingSpan)
-                        lineTo(cx, bottomY)
-                        lineTo(cx + wingSpan, bottomY - wingSpan)
-                    }
-                    drawPath(
-                        path = arrowHead,
-                        color = colors.textPrimary,
-                        style = Stroke(
-                            width = 5.dp.toPx(),
-                            cap = StrokeCap.Round,
-                            join = StrokeJoin.Round
+                Canvas(modifier = Modifier.size(40.dp)) {
+                    val strokeW = 4.2.dp.toPx()
+                    val progress = arrowDrop.value
+                    val cx = size.width / 2f
+                    val topY = size.height * 0.14f
+                    val targetArrowBottomY = size.height * 0.68f
+                    val bottomY = topY + (targetArrowBottomY - topY) * progress
+
+                    drawLine(
+                        color = Color.White,
+                        start = Offset(cx, topY),
+                        end = Offset(cx, bottomY),
+                        strokeWidth = strokeW,
+                        cap = StrokeCap.Round
+                    )
+
+                    if (progress > 0.35f) {
+                        val wingProgress = ((progress - 0.35f) / 0.65f).coerceIn(0f, 1f)
+                        val wingSpan = size.width * 0.24f * wingProgress
+                        val arrowHead = Path().apply {
+                            moveTo(cx - wingSpan, bottomY - wingSpan)
+                            lineTo(cx, bottomY)
+                            lineTo(cx + wingSpan, bottomY - wingSpan)
+                        }
+                        drawPath(
+                            path = arrowHead,
+                            color = Color.White,
+                            style = Stroke(
+                                width = strokeW,
+                                cap = StrokeCap.Round,
+                                join = StrokeJoin.Round
+                            )
                         )
+                    }
+
+                    val trayAlpha = progress.coerceIn(0.2f, 1f)
+                    val trayY = size.height * 0.86f
+                    drawLine(
+                        color = Color.White.copy(alpha = trayAlpha),
+                        start = Offset(size.width * 0.16f, trayY),
+                        end = Offset(size.width * 0.84f, trayY),
+                        strokeWidth = strokeW,
+                        cap = StrokeCap.Round
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             Text(
                 text = "GrabOx",
                 style = MaterialTheme.typography.headlineSmall.copy(
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.2.sp
                 ),
-                color = colors.textPrimary,
+                color = Color(0xFFF5F5F7),
                 modifier = Modifier.graphicsLayer {
                     alpha = textAlpha.value
                     translationY = textOffsetY.value

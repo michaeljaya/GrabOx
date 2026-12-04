@@ -1,8 +1,10 @@
 package com.grabox.downloader.ui
 
 import android.text.format.Formatter
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExperimentalAnimationApi
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
@@ -14,10 +16,15 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -33,7 +40,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -47,6 +53,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -82,22 +90,22 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
-import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -111,9 +119,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.grabox.downloader.BuildConfig
 import com.grabox.downloader.R
 import com.grabox.downloader.domain.AudioBitrate
 import com.grabox.downloader.domain.DownloadJob
@@ -121,8 +134,15 @@ import com.grabox.downloader.domain.FilenameSanitizer
 import com.grabox.downloader.domain.JobStatus
 import com.grabox.downloader.domain.MediaPreview
 import com.grabox.downloader.domain.OutputFormat
+import com.grabox.downloader.domain.PlatformSource
 import com.grabox.downloader.domain.VideoQualityOption
 import com.grabox.downloader.ui.theme.LocalGrabOxColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -155,105 +175,167 @@ fun GrabOxScreen(
 ) {
     val colors = LocalGrabOxColors.current
     var showInfoSheet by remember { mutableStateOf(false) }
+    var selectedJobDetail by remember { mutableStateOf<DownloadJob?>(null) }
 
-    Scaffold(
-        containerColor = colors.background,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        topBar = {
-            GrabOxTopBar(
-                isDarkTheme = state.isDarkTheme,
-                onToggleTheme = onToggleTheme,
-                onOpenInfo = { showInfoSheet = true }
-            )
+    LaunchedEffect(state.engineBannerMessage, state.isUpdatingEngine) {
+        if (state.engineBannerMessage != null && !state.isUpdatingEngine) {
+            delay(4000L)
+            onDismissBanner()
         }
-    ) { innerPadding ->
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .navigationBarsPadding()
-                .imePadding()
-        ) {
-            val isWideLayout = maxWidth >= 720.dp
-            val scrollState = rememberScrollState()
-            val scrollTopMarginPx = with(LocalDensity.current) { 8.dp.roundToPx() }
-            var previewCardTopPx by remember { mutableIntStateOf(0) }
-            var downloadsCardTopPx by remember { mutableIntStateOf(0) }
-            var previewScrollToken by remember { mutableIntStateOf(0) }
-            var lastHandledPreviewScrollToken by remember { mutableIntStateOf(0) }
-            var downloadScrollToken by remember { mutableIntStateOf(0) }
-            var lastHandledDownloadScrollToken by remember { mutableIntStateOf(0) }
-            var previousPreviewState by remember { mutableStateOf(state.previewState) }
+    }
 
-            LaunchedEffect(state.previewState, previewScrollToken, isWideLayout) {
-                val movedFromLoading = previousPreviewState is PreviewPanelState.Loading &&
-                    (state.previewState is PreviewPanelState.Ready || state.previewState is PreviewPanelState.Error)
-                val explicitRequest = previewScrollToken != lastHandledPreviewScrollToken &&
-                    (state.previewState is PreviewPanelState.Ready || state.previewState is PreviewPanelState.Error)
-                previousPreviewState = state.previewState
+    BackHandler(enabled = selectedJobDetail != null) {
+        selectedJobDetail = null
+    }
 
-                if (!isWideLayout && (movedFromLoading || explicitRequest)) {
-                    lastHandledPreviewScrollToken = previewScrollToken
-                    waitForScrollLayoutSettle(scrollState)
-                    val targetY = (previewCardTopPx - scrollTopMarginPx).coerceIn(0, scrollState.maxValue)
-                    scrollState.animateScrollTo(
-                        value = targetY,
-                        animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing)
-                    )
-                }
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            containerColor = colors.background,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            topBar = {
+                GrabOxTopBar(
+                    isDarkTheme = state.isDarkTheme,
+                    onToggleTheme = onToggleTheme,
+                    onOpenInfo = { showInfoSheet = true }
+                )
             }
-
-            LaunchedEffect(state.jobs.firstOrNull()?.id, downloadScrollToken, isWideLayout) {
-                if (!isWideLayout &&
-                    downloadScrollToken != lastHandledDownloadScrollToken &&
-                    state.jobs.isNotEmpty()
-                ) {
-                    lastHandledDownloadScrollToken = downloadScrollToken
-                    waitForScrollLayoutSettle(scrollState)
-                    val targetY = (downloadsCardTopPx - scrollTopMarginPx).coerceIn(0, scrollState.maxValue)
-                    scrollState.animateScrollTo(
-                        value = targetY,
-                        animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing)
-                    )
-                }
-            }
-
-            Column(
+        ) { innerPadding ->
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(scrollState)
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                    .padding(innerPadding)
+                    .navigationBarsPadding()
+                    .imePadding()
             ) {
-                AnimatedVisibility(visible = state.engineBannerMessage != null) {
-                    state.engineBannerMessage?.let { msg ->
-                        BannerNotice(message = msg, onDismiss = onDismissBanner)
+                val isWideLayout = maxWidth >= 720.dp
+                val scrollState = rememberScrollState()
+                val scrollTopMarginPx = with(LocalDensity.current) { 8.dp.roundToPx() }
+                var previewCardTopPx by remember { mutableIntStateOf(0) }
+                var downloadsCardTopPx by remember { mutableIntStateOf(0) }
+                var previewScrollToken by remember { mutableIntStateOf(0) }
+                var lastHandledPreviewScrollToken by remember { mutableIntStateOf(0) }
+                var downloadScrollToken by remember { mutableIntStateOf(0) }
+                var lastHandledDownloadScrollToken by remember { mutableIntStateOf(0) }
+                var previousPreviewState by remember { mutableStateOf(state.previewState) }
+
+                LaunchedEffect(state.previewState, previewScrollToken, isWideLayout) {
+                    val movedFromLoading = previousPreviewState is PreviewPanelState.Loading &&
+                        (state.previewState is PreviewPanelState.Ready || state.previewState is PreviewPanelState.Error)
+                    val explicitRequest = previewScrollToken != lastHandledPreviewScrollToken &&
+                        (state.previewState is PreviewPanelState.Ready || state.previewState is PreviewPanelState.Error)
+                    previousPreviewState = state.previewState
+
+                    if (!isWideLayout && (movedFromLoading || explicitRequest)) {
+                        lastHandledPreviewScrollToken = previewScrollToken
+                        waitForScrollLayoutSettle(scrollState)
+                        val targetY = (previewCardTopPx - scrollTopMarginPx).coerceIn(0, scrollState.maxValue)
+                        scrollState.animateScrollTo(
+                            value = targetY,
+                            animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing)
+                        )
                     }
                 }
 
-                if (isWideLayout) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp),
-                        verticalAlignment = Alignment.Top
+                LaunchedEffect(state.jobs.firstOrNull()?.id, downloadScrollToken, isWideLayout) {
+                    if (!isWideLayout &&
+                        downloadScrollToken != lastHandledDownloadScrollToken &&
+                        state.jobs.isNotEmpty()
                     ) {
-                        Column(
-                            modifier = Modifier.weight(1.08f),
-                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        lastHandledDownloadScrollToken = downloadScrollToken
+                        waitForScrollLayoutSettle(scrollState)
+                        val targetY = (downloadsCardTopPx - scrollTopMarginPx).coerceIn(0, scrollState.maxValue)
+                        scrollState.animateScrollTo(
+                            value = targetY,
+                            animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing)
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(scrollState)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    if (isWideLayout) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            verticalAlignment = Alignment.Top
                         ) {
-                            UrlInputCard(
-                                urlInput = state.urlInput,
-                                isFetching = state.previewState is PreviewPanelState.Loading,
-                                onUrlChange = onUrlChange,
-                                onClearUrl = onClearUrl,
-                                onAnalyzeUrl = onAnalyzeUrl
-                            )
+                            Column(
+                                modifier = Modifier.weight(1.08f),
+                                verticalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                UrlInputCard(
+                                    urlInput = state.urlInput,
+                                    isFetching = state.previewState is PreviewPanelState.Loading,
+                                    onUrlChange = onUrlChange,
+                                    onClearUrl = onClearUrl,
+                                    onAnalyzeUrl = onAnalyzeUrl
+                                )
+                                PreviewStateContainer(
+                                    previewState = state.previewState,
+                                    customFileName = customFileName,
+                                    customCreator = customCreator,
+                                    onCancelMetadata = onCancelMetadata,
+                                    onRetryMetadata = onAnalyzeUrl,
+                                    onClearUrl = onClearUrl,
+                                    onSelectFormat = onSelectFormat,
+                                    onSelectBitrate = onSelectBitrate,
+                                    onSelectVideoQuality = onSelectVideoQuality,
+                                    onSelectCarouselClip = onSelectCarouselClip,
+                                    onCustomFileNameChange = onCustomFileNameChange,
+                                    onClearCustomFileName = onClearCustomFileName,
+                                    onResetCustomFileName = onResetCustomFileName,
+                                    onCustomCreatorChange = onCustomCreatorChange,
+                                    onClearCustomCreator = onClearCustomCreator,
+                                    onResetCustomCreator = onResetCustomCreator,
+                                    onStartDownload = onStartDownload
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(0.92f),
+                                verticalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                SimplifiedQueueHistoryCard(
+                                    jobs = state.jobs,
+                                    onCancelJob = onCancelJob,
+                                    onRetryJob = onRetryJob,
+                                    onRemoveJob = onRemoveJob,
+                                    onOpenMedia = onOpenMedia,
+                                    onInspectJob = { selectedJobDetail = it }
+                                )
+                            }
+                        }
+                    } else {
+                        UrlInputCard(
+                            urlInput = state.urlInput,
+                            isFetching = state.previewState is PreviewPanelState.Loading,
+                            onUrlChange = onUrlChange,
+                            onClearUrl = onClearUrl,
+                            onAnalyzeUrl = {
+                                previewScrollToken++
+                                onAnalyzeUrl()
+                            }
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { coords ->
+                                    previewCardTopPx = coords.positionInParent().y.toInt()
+                                }
+                        ) {
                             PreviewStateContainer(
                                 previewState = state.previewState,
                                 customFileName = customFileName,
                                 customCreator = customCreator,
                                 onCancelMetadata = onCancelMetadata,
-                                onRetryMetadata = onAnalyzeUrl,
+                                onRetryMetadata = {
+                                    previewScrollToken++
+                                    onAnalyzeUrl()
+                                },
                                 onClearUrl = onClearUrl,
                                 onSelectFormat = onSelectFormat,
                                 onSelectBitrate = onSelectBitrate,
@@ -265,86 +347,61 @@ fun GrabOxScreen(
                                 onCustomCreatorChange = onCustomCreatorChange,
                                 onClearCustomCreator = onClearCustomCreator,
                                 onResetCustomCreator = onResetCustomCreator,
-                                onStartDownload = onStartDownload
+                                onStartDownload = {
+                                    downloadScrollToken++
+                                    onStartDownload()
+                                }
                             )
                         }
-                        Column(
-                            modifier = Modifier.weight(0.92f),
-                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { coords ->
+                                    downloadsCardTopPx = coords.positionInParent().y.toInt()
+                                }
                         ) {
                             SimplifiedQueueHistoryCard(
                                 jobs = state.jobs,
                                 onCancelJob = onCancelJob,
                                 onRetryJob = onRetryJob,
                                 onRemoveJob = onRemoveJob,
-                                onOpenMedia = onOpenMedia
+                                onOpenMedia = onOpenMedia,
+                                onInspectJob = { selectedJobDetail = it }
                             )
                         }
                     }
-                } else {
-                    UrlInputCard(
-                        urlInput = state.urlInput,
-                        isFetching = state.previewState is PreviewPanelState.Loading,
-                        onUrlChange = onUrlChange,
-                        onClearUrl = onClearUrl,
-                        onAnalyzeUrl = {
-                            previewScrollToken++
-                            onAnalyzeUrl()
-                        }
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onGloballyPositioned { coords ->
-                                previewCardTopPx = coords.positionInParent().y.toInt()
-                            }
-                    ) {
-                        PreviewStateContainer(
-                            previewState = state.previewState,
-                            customFileName = customFileName,
-                            customCreator = customCreator,
-                            onCancelMetadata = onCancelMetadata,
-                            onRetryMetadata = {
-                                previewScrollToken++
-                                onAnalyzeUrl()
-                            },
-                            onClearUrl = onClearUrl,
-                            onSelectFormat = onSelectFormat,
-                            onSelectBitrate = onSelectBitrate,
-                            onSelectVideoQuality = onSelectVideoQuality,
-                            onSelectCarouselClip = onSelectCarouselClip,
-                            onCustomFileNameChange = onCustomFileNameChange,
-                            onClearCustomFileName = onClearCustomFileName,
-                            onResetCustomFileName = onResetCustomFileName,
-                            onCustomCreatorChange = onCustomCreatorChange,
-                            onClearCustomCreator = onClearCustomCreator,
-                            onResetCustomCreator = onResetCustomCreator,
-                            onStartDownload = {
-                                downloadScrollToken++
-                                onStartDownload()
-                            }
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onGloballyPositioned { coords ->
-                                downloadsCardTopPx = coords.positionInParent().y.toInt()
-                            }
-                    ) {
-                        SimplifiedQueueHistoryCard(
-                            jobs = state.jobs,
-                            onCancelJob = onCancelJob,
-                            onRetryJob = onRetryJob,
-                            onRemoveJob = onRemoveJob,
-                            onOpenMedia = onOpenMedia
-                        )
-                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                // Floating top notification overlay so closing never shifts scroll position
+                AnimatedVisibility(
+                    visible = state.engineBannerMessage != null,
+                    enter = fadeIn(tween(220)) + slideInVertically(tween(240, easing = FastOutSlowInEasing)) { -it / 2 },
+                    exit = fadeOut(tween(180)) + slideOutVertically(tween(180)) { -it / 2 },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    state.engineBannerMessage?.let { msg ->
+                        BannerNotice(message = msg, onDismiss = onDismissBanner)
+                    }
+                }
             }
         }
+
+        DownloadJobDetailOverlay(
+            job = selectedJobDetail,
+            onDismiss = { selectedJobDetail = null },
+            onOpenMedia = { job ->
+                selectedJobDetail = null
+                onOpenMedia(job)
+            },
+            onRetryJob = { job ->
+                selectedJobDetail = null
+                onRetryJob(job.id)
+            }
+        )
     }
 
     if (showInfoSheet) {
@@ -360,11 +417,28 @@ fun GrabOxScreen(
                     .padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = "Tentang GrabOx",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colors.textPrimary
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Tentang GrabOx",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.textPrimary
+                    )
+                    Surface(
+                        color = colors.accentTint,
+                        shape = CircleShape
+                    ) {
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.onAccentTint,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
                 Text(
                     text = "Unduh MP3 dan MP4 dari YouTube, Instagram, dan TikTok langsung di perangkat.",
                     style = MaterialTheme.typography.bodyMedium,
@@ -414,10 +488,7 @@ private fun GrabOxTopBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            GrabOxMark(
-                accent = colors.accentPrimary,
-                ink = colors.textPrimary
-            )
+            GrabOxMark(isDarkTheme = isDarkTheme)
             Text(
                 text = "GrabOx",
                 style = MaterialTheme.typography.headlineSmall,
@@ -475,43 +546,35 @@ private fun GrabOxTopBar(
 }
 
 @Composable
-private fun GrabOxMark(accent: Color, ink: Color) {
-    Canvas(modifier = Modifier.size(30.dp)) {
-        val stroke = 2.6.dp.toPx()
-        val inset = stroke / 2f
-        val radius = 7.dp.toPx()
-        drawRoundRect(
-            color = accent,
-            topLeft = Offset(inset, inset),
-            size = Size(size.width - stroke, size.height - stroke),
-            cornerRadius = CornerRadius(radius, radius),
-            style = Stroke(width = stroke)
-        )
-        val cx = size.width / 2f
-        val top = size.height * 0.28f
-        val bottom = size.height * 0.68f
-        drawLine(
-            color = ink,
-            start = Offset(cx, top),
-            end = Offset(cx, bottom),
-            strokeWidth = 2.4.dp.toPx(),
-            cap = StrokeCap.Round
-        )
-        val wing = size.width * 0.16f
-        drawLine(
-            color = ink,
-            start = Offset(cx - wing, bottom - wing),
-            end = Offset(cx, bottom),
-            strokeWidth = 2.4.dp.toPx(),
-            cap = StrokeCap.Round
-        )
-        drawLine(
-            color = ink,
-            start = Offset(cx + wing, bottom - wing),
-            end = Offset(cx, bottom),
-            strokeWidth = 2.4.dp.toPx(),
-            cap = StrokeCap.Round
-        )
+private fun GrabOxMark(isDarkTheme: Boolean) {
+    val colors = LocalGrabOxColors.current
+    Surface(
+        color = Color(0xFF000000),
+        shape = RoundedCornerShape(10.dp),
+        border = if (isDarkTheme) BorderStroke(1.dp, colors.divider) else null
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = "GO",
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontSize = 15.sp,
+                    lineHeight = 18.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-0.5).sp
+                ),
+                color = Color(0xFF4DA3FF)
+            )
+            Icon(
+                painter = painterResource(id = R.drawable.ic_download),
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(16.dp)
+            )
+        }
     }
 }
 
@@ -524,6 +587,8 @@ private fun BannerNotice(
     Surface(
         color = colors.surface,
         shape = RoundedCornerShape(16.dp),
+        shadowElevation = 6.dp,
+        border = BorderStroke(0.5.dp, colors.divider),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -715,6 +780,7 @@ private fun PreviewStateContainer(
             PreviewPanelState.Empty -> SupportedPlatformsStrip()
             is PreviewPanelState.Loading -> LoadingPreviewCard(
                 canonicalUrl = target.canonicalUrl,
+                platform = target.platform,
                 onCancel = onCancelMetadata
             )
             is PreviewPanelState.Error -> ErrorPreviewCard(
@@ -756,9 +822,31 @@ private fun SupportedPlatformsStrip() {
 @Composable
 private fun LoadingPreviewCard(
     canonicalUrl: String,
+    platform: PlatformSource?,
     onCancel: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    var elapsedSeconds by remember(canonicalUrl) { mutableIntStateOf(0) }
+
+    LaunchedEffect(canonicalUrl) {
+        elapsedSeconds = 0
+        while (true) {
+            delay(1000L)
+            elapsedSeconds++
+        }
+    }
+
+    val estimateRange = when (platform) {
+        PlatformSource.YOUTUBE -> "2-6 detik"
+        PlatformSource.INSTAGRAM, PlatformSource.TIKTOK -> "3-8 detik"
+        null -> "3-8 detik"
+    }
+    val timingText = if (elapsedSeconds <= 8) {
+        "Perkiraan $estimateRange · ${elapsedSeconds}d"
+    } else {
+        "Menyambung ke server sumber · ${elapsedSeconds}d"
+    }
+
     Surface(
         color = colors.surface,
         shape = RoundedCornerShape(20.dp),
@@ -766,7 +854,7 @@ private fun LoadingPreviewCard(
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -795,6 +883,12 @@ private fun LoadingPreviewCard(
                     .clip(CircleShape)
             )
             Text(
+                text = timingText,
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                color = colors.accentPrimary,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
                 text = canonicalUrl,
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.textSecondary,
@@ -812,14 +906,30 @@ private fun ErrorPreviewCard(
     onClear: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val clearInteraction = remember { MutableInteractionSource() }
+    val retryInteraction = remember { MutableInteractionSource() }
+    val clearPressed by clearInteraction.collectIsPressedAsState()
+    val retryPressed by retryInteraction.collectIsPressedAsState()
+    val clearScale by animateFloatAsState(
+        targetValue = if (clearPressed) 0.97f else 1f,
+        animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMedium),
+        label = "errorClearScale"
+    )
+    val retryScale by animateFloatAsState(
+        targetValue = if (retryPressed) 0.97f else 1f,
+        animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMedium),
+        label = "errorRetryScale"
+    )
+
     Surface(
         color = colors.errorContainer,
         shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(0.5.dp, colors.onError.copy(alpha = 0.25f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.Top,
@@ -834,26 +944,57 @@ private fun ErrorPreviewCard(
                 Text(
                     text = message,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onError
+                    color = colors.onError,
+                    modifier = Modifier.weight(1f)
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Button(
-                    onClick = onRetry,
-                    shape = CircleShape,
+                    onClick = onClear,
+                    interactionSource = clearInteraction,
+                    shape = RoundedCornerShape(14.dp),
+                    elevation = null,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.surface,
-                        contentColor = colors.onError
+                        contentColor = colors.textPrimary
                     ),
-                    modifier = Modifier.heightIn(min = 48.dp)
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .graphicsLayer {
+                            scaleX = clearScale
+                            scaleY = clearScale
+                        }
                 ) {
-                    Text(text = "Coba Lagi")
+                    Text(
+                        text = "Bersihkan",
+                        style = MaterialTheme.typography.labelLarge
+                    )
                 }
-                TextButton(
-                    onClick = onClear,
-                    modifier = Modifier.heightIn(min = 48.dp)
+                Button(
+                    onClick = onRetry,
+                    interactionSource = retryInteraction,
+                    shape = RoundedCornerShape(14.dp),
+                    elevation = null,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.errorPrimary,
+                        contentColor = colors.onErrorPrimary
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .graphicsLayer {
+                            scaleX = retryScale
+                            scaleY = retryScale
+                        }
                 ) {
-                    Text(text = "Bersihkan", color = colors.onError)
+                    Text(
+                        text = "Coba Lagi",
+                        style = MaterialTheme.typography.labelLarge
+                    )
                 }
             }
         }
@@ -1001,26 +1142,42 @@ private fun ReadyPreviewCard(
             ) { format ->
                 if (format == OutputFormat.MP3) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AudioBitrate.entries.chunked(2).forEach { pair ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                pair.forEach { bitrate ->
-                                    ChoiceChipPill(
-                                        label = bitrate.label,
-                                        selected = state.selectedAudioBitrate == bitrate,
-                                        onClick = { onSelectBitrate(bitrate) },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                            }
+                        val selectedBitrateIdx = AudioBitrate.entries.indexOf(state.selectedAudioBitrate)
+                        SlidingGridSelector(
+                            items = AudioBitrate.entries,
+                            selectedIndex = selectedBitrateIdx,
+                            rowHeight = 48.dp,
+                            onSelect = onSelectBitrate
+                        ) { bitrate, isSelected ->
+                            val textColor by animateColorAsState(
+                                targetValue = if (isSelected) colors.onAccent else colors.textPrimary,
+                                animationSpec = spring(
+                                    dampingRatio = 0.85f,
+                                    stiffness = Spring.StiffnessMediumLow
+                                ),
+                                label = "bitrateFg"
+                            )
+                            Text(
+                                text = bitrate.label,
+                                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                                color = textColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        Text(
-                            text = state.selectedAudioBitrate.usageNote,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textSecondary
-                        )
+                        AnimatedContent(
+                            targetState = state.selectedAudioBitrate,
+                            transitionSpec = {
+                                fadeIn(tween(220)) togetherWith fadeOut(tween(150))
+                            },
+                            label = "usageNoteAnim"
+                        ) { bitrate ->
+                            Text(
+                                text = bitrate.usageNote,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary
+                            )
+                        }
                     }
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1032,32 +1189,58 @@ private fun ReadyPreviewCard(
                             )
                         } else {
                             val context = LocalContext.current
-                            availableQualities.chunked(2).forEach { pair ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            val selectedQualityIdx = availableQualities.indexOfFirst {
+                                it.height == state.selectedVideoQuality?.height
+                            }.coerceAtLeast(0)
+                            SlidingGridSelector(
+                                items = availableQualities,
+                                selectedIndex = selectedQualityIdx,
+                                rowHeight = 58.dp,
+                                onSelect = onSelectVideoQuality
+                            ) { option, isSelected ->
+                                val resTitle = if ((option.fps ?: 0) >= 50) {
+                                    "${option.height}p${option.fps}"
+                                } else {
+                                    "${option.height}p"
+                                }
+                                val codecTag = if (option.hasNativeH264) "H.264" else "VP9/HEVC"
+                                val sizePart = option.estimatedBytes?.let {
+                                    " · ${Formatter.formatShortFileSize(context, it)}"
+                                }.orEmpty()
+                                val titleColor by animateColorAsState(
+                                    targetValue = if (isSelected) colors.onAccent else colors.textPrimary,
+                                    animationSpec = spring(
+                                        dampingRatio = 0.85f,
+                                        stiffness = Spring.StiffnessMediumLow
+                                    ),
+                                    label = "resTitleFg"
+                                )
+                                val subColor by animateColorAsState(
+                                    targetValue = if (isSelected) colors.onAccent else colors.textSecondary,
+                                    animationSpec = spring(
+                                        dampingRatio = 0.85f,
+                                        stiffness = Spring.StiffnessMediumLow
+                                    ),
+                                    label = "resSubFg"
+                                )
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
-                                    pair.forEach { option ->
-                                        val resTitle = if ((option.fps ?: 0) >= 50) {
-                                            "${option.height}p${option.fps}"
-                                        } else {
-                                            "${option.height}p"
-                                        }
-                                        val codecTag = if (option.hasNativeH264) "H.264" else "VP9/HEVC"
-                                        val sizePart = option.estimatedBytes?.let {
-                                            " · ${Formatter.formatShortFileSize(context, it)}"
-                                        }.orEmpty()
-                                        VideoQualityChip(
-                                            resolutionTitle = resTitle,
-                                            subtitle = "$codecTag$sizePart",
-                                            selected = state.selectedVideoQuality?.height == option.height,
-                                            onClick = { onSelectVideoQuality(option) },
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                    }
-                                    if (pair.size == 1) {
-                                        Spacer(modifier = Modifier.weight(1f))
-                                    }
+                                    Text(
+                                        text = resTitle,
+                                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                                        color = titleColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "$codecTag$sizePart",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                        color = subColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                         }
@@ -1128,6 +1311,7 @@ private fun ReadyPreviewCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MetadataInputField(
     label: String,
@@ -1143,8 +1327,19 @@ private fun MetadataInputField(
     onDone: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val density = LocalDensity.current
+    val coroutineScope = rememberCoroutineScope()
+    val focusRequester = remember { FocusRequester() }
+    val bringIntoViewRequester = remember { BringIntoViewRequester() }
+    var fieldSizePx by remember { mutableStateOf(IntSize.Zero) }
 
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .bringIntoViewRequester(bringIntoViewRequester)
+            .onSizeChanged { fieldSizePx = it },
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1175,7 +1370,26 @@ private fun MetadataInputField(
             onValueChange = onValueChange,
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp)),
+                .clip(RoundedCornerShape(14.dp))
+                .focusRequester(focusRequester)
+                .onFocusChanged { focusState ->
+                    if (focusState.isFocused) {
+                        coroutineScope.launch {
+                            delay(240L)
+                            val padPx = with(density) { 112.dp.toPx() }
+                            val targetW = fieldSizePx.width.toFloat().coerceAtLeast(1f)
+                            val targetH = fieldSizePx.height.toFloat().coerceAtLeast(1f)
+                            bringIntoViewRequester.bringIntoView(
+                                Rect(
+                                    left = 0f,
+                                    top = -padPx,
+                                    right = targetW,
+                                    bottom = targetH + padPx
+                                )
+                            )
+                        }
+                    }
+                },
             placeholder = {
                 Text(
                     text = placeholder,
@@ -1185,7 +1399,10 @@ private fun MetadataInputField(
             trailingIcon = {
                 if (value.text.isNotEmpty()) {
                     IconButton(
-                        onClick = onClear,
+                        onClick = {
+                            onClear()
+                            focusRequester.requestFocus()
+                        },
                         modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                     ) {
                         Icon(
@@ -1225,72 +1442,121 @@ private fun MetadataInputField(
 }
 
 @Composable
-private fun VideoQualityChip(
-    resolutionTitle: String,
-    subtitle: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
+private fun <T> SlidingGridSelector(
+    items: List<T>,
+    selectedIndex: Int,
+    rowHeight: Dp,
+    onSelect: (T) -> Unit,
+    cellContent: @Composable (item: T, selected: Boolean) -> Unit
 ) {
+    if (items.isEmpty()) return
     val colors = LocalGrabOxColors.current
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.96f else 1f,
-        animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMedium),
-        label = "videoChipScale"
-    )
-    val bg by animateColorAsState(
-        targetValue = if (selected) colors.accentPrimary else colors.surfaceMuted,
-        animationSpec = tween(180),
-        label = "videoChipBg"
-    )
-    val titleColor by animateColorAsState(
-        targetValue = if (selected) colors.onAccent else colors.textPrimary,
-        animationSpec = tween(180),
-        label = "videoChipTitle"
-    )
-    val subColor by animateColorAsState(
-        targetValue = if (selected) colors.onAccent else colors.textSecondary,
-        animationSpec = tween(180),
-        label = "videoChipSub"
-    )
+    val hGap = 8.dp
+    val vGap = 8.dp
+    val safeIndex = selectedIndex.coerceIn(0, items.lastIndex)
+    val selectedRow = safeIndex / 2
+    val selectedCol = safeIndex % 2
+    val rows = items.chunked(2)
 
-    Button(
-        onClick = onClick,
-        interactionSource = interactionSource,
-        shape = RoundedCornerShape(14.dp),
-        elevation = null,
-        colors = ButtonDefaults.buttonColors(
-            containerColor = bg,
-            contentColor = titleColor
-        ),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-        modifier = modifier
-            .heightIn(min = 56.dp)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-    ) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val colWidth = (maxWidth - hGap) / 2
+        val thumbX by animateDpAsState(
+            targetValue = if (selectedCol == 1) colWidth + hGap else 0.dp,
+            animationSpec = spring(
+                dampingRatio = 0.86f,
+                stiffness = Spring.StiffnessMediumLow
+            ),
+            label = "gridThumbX"
+        )
+        val thumbY by animateDpAsState(
+            targetValue = (rowHeight + vGap) * selectedRow,
+            animationSpec = spring(
+                dampingRatio = 0.86f,
+                stiffness = Spring.StiffnessMediumLow
+            ),
+            label = "gridThumbY"
+        )
+
+        // Base neutral pill slots
         Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(vGap)
         ) {
-            Text(
-                text = resolutionTitle,
-                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                color = titleColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                color = subColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            rows.forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(hGap)
+                ) {
+                    pair.forEach { _ ->
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(rowHeight)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(colors.surfaceMuted)
+                        )
+                    }
+                    if (pair.size == 1) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+
+        // Gliding accent pill indicator behind labels
+        Box(
+            modifier = Modifier
+                .offset(x = thumbX, y = thumbY)
+                .width(colWidth)
+                .height(rowHeight)
+                .clip(RoundedCornerShape(14.dp))
+                .background(colors.accentPrimary)
+        )
+
+        // Interactive foreground labels without harsh Material click shadow
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(vGap)
+        ) {
+            rows.forEachIndexed { rowIdx, pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(hGap)
+                ) {
+                    pair.forEachIndexed { colIdx, item ->
+                        val itemIndex = rowIdx * 2 + colIdx
+                        val isSelected = itemIndex == safeIndex
+                        val interactionSource = remember { MutableInteractionSource() }
+                        val isPressed by interactionSource.collectIsPressedAsState()
+                        val pressAlpha by animateFloatAsState(
+                            targetValue = if (isPressed && !isSelected) 0.65f else 1f,
+                            animationSpec = tween(110),
+                            label = "gridPressAlpha"
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(rowHeight)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable(
+                                    interactionSource = interactionSource,
+                                    indication = null,
+                                    role = Role.RadioButton,
+                                    onClick = { onSelect(item) }
+                                )
+                                .graphicsLayer { alpha = pressAlpha }
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            cellContent(item, isSelected)
+                        }
+                    }
+                    if (pair.size == 1) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                }
+            }
         }
     }
 }
@@ -1583,13 +1849,10 @@ private fun SimplifiedQueueHistoryCard(
     onCancelJob: (String) -> Unit,
     onRetryJob: (String) -> Unit,
     onRemoveJob: (String) -> Unit,
-    onOpenMedia: (DownloadJob) -> Unit
+    onOpenMedia: (DownloadJob) -> Unit,
+    onInspectJob: (DownloadJob) -> Unit
 ) {
     val colors = LocalGrabOxColors.current
-
-    if (jobs.isEmpty()) {
-        return
-    }
 
     Surface(
         color = colors.surface,
@@ -1608,21 +1871,60 @@ private fun SimplifiedQueueHistoryCard(
                     .semantics { heading() }
             )
 
-            jobs.forEachIndexed { index, job ->
-                if (index > 0) {
-                    HorizontalDivider(
-                        thickness = 0.5.dp,
-                        color = colors.divider,
-                        modifier = Modifier.padding(start = 68.dp, end = 16.dp)
+            if (jobs.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(colors.surfaceMuted),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_download),
+                            contentDescription = null,
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Text(
+                        text = "Tidak ada histori unduhan",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = "Riwayat lagu MP3 dan video MP4 yang diunduh akan tampil di sini.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        textAlign = TextAlign.Center
                     )
                 }
-                CompactJobRow(
-                    job = job,
-                    onCancel = { onCancelJob(job.id) },
-                    onRetry = { onRetryJob(job.id) },
-                    onRemove = { onRemoveJob(job.id) },
-                    onOpen = { onOpenMedia(job) }
-                )
+            } else {
+                jobs.forEachIndexed { index, job ->
+                    if (index > 0) {
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = colors.divider,
+                            modifier = Modifier.padding(start = 68.dp, end = 16.dp)
+                        )
+                    }
+                    CompactJobRow(
+                        job = job,
+                        onCancel = { onCancelJob(job.id) },
+                        onRetry = { onRetryJob(job.id) },
+                        onRemove = { onRemoveJob(job.id) },
+                        onOpen = { onOpenMedia(job) },
+                        onInspect = { onInspectJob(job) }
+                    )
+                }
             }
         }
     }
@@ -1634,7 +1936,8 @@ private fun CompactJobRow(
     onCancel: () -> Unit,
     onRetry: () -> Unit,
     onRemove: () -> Unit,
-    onOpen: () -> Unit
+    onOpen: () -> Unit,
+    onInspect: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
     val context = LocalContext.current
@@ -1642,6 +1945,7 @@ private fun CompactJobRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .clickable(onClick = onInspect)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -1826,6 +2130,246 @@ private fun CompactJobRow(
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalAnimationApi::class)
+@Composable
+private fun DownloadJobDetailOverlay(
+    job: DownloadJob?,
+    onDismiss: () -> Unit,
+    onOpenMedia: (DownloadJob) -> Unit,
+    onRetryJob: (DownloadJob) -> Unit
+) {
+    val colors = LocalGrabOxColors.current
+    val context = LocalContext.current
+    var latestJob by remember { mutableStateOf(job) }
+    if (job != null) {
+        latestJob = job
+    }
+    val visible = job != null
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(220, easing = FastOutSlowInEasing)),
+        exit = fadeOut(tween(180, easing = FastOutSlowInEasing))
+    ) {
+        val current = latestJob ?: return@AnimatedVisibility
+        val scrimInteraction = remember { MutableInteractionSource() }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.52f))
+                .clickable(
+                    interactionSource = scrimInteraction,
+                    indication = null,
+                    onClick = onDismiss
+                )
+                .padding(horizontal = 20.dp, vertical = 24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            val cardInteraction = remember { MutableInteractionSource() }
+            Surface(
+                color = colors.surface,
+                shape = RoundedCornerShape(24.dp),
+                shadowElevation = 12.dp,
+                border = BorderStroke(0.5.dp, colors.divider),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateEnterExit(
+                        enter = scaleIn(
+                            initialScale = 0.92f,
+                            animationSpec = spring(
+                                dampingRatio = 0.84f,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        ) + fadeIn(tween(200)),
+                        exit = scaleOut(
+                            targetScale = 0.94f,
+                            animationSpec = tween(170)
+                        ) + fadeOut(tween(150))
+                    )
+                    .clickable(
+                        interactionSource = cardInteraction,
+                        indication = null,
+                        onClick = {}
+                    )
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    val (statusBg, statusFg) = when (current.status) {
+                        JobStatus.COMPLETED -> colors.successContainer to colors.onSuccess
+                        JobStatus.FAILED -> colors.errorContainer to colors.onError
+                        else -> colors.accentTint to colors.onAccentTint
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            color = statusBg,
+                            shape = CircleShape
+                        ) {
+                            Text(
+                                text = "${current.platform.displayName} · ${current.status.label}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = statusFg,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Tutup detail unduhan",
+                                tint = colors.textSecondary
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = current.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.textPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+
+                    val defaultFile = current.targetFileName?.takeIf { it.isNotBlank() } ?: run {
+                        val tag = when (current.outputFormat) {
+                            OutputFormat.MP3 -> "${current.audioBitrate?.kbps ?: 320}kbps"
+                            OutputFormat.MP4 -> current.videoQuality?.label?.replace(" ", "_") ?: "video"
+                        }
+                        FilenameSanitizer.buildDownloadFileName(
+                            title = current.title,
+                            qualityTag = tag,
+                            extension = current.outputFormat.extension
+                        )
+                    }
+                    val dateFormat = remember { SimpleDateFormat("dd MMM yyyy, HH:mm", Locale("id", "ID")) }
+                    val timeText = dateFormat.format(Date(current.completedAtMillis ?: current.createdAtMillis))
+                    val sizeText = current.fileSizeBytes?.let { Formatter.formatShortFileSize(context, it) } ?: "-"
+                    val locationText = current.outputDisplayLocation ?: when (current.outputFormat) {
+                        OutputFormat.MP3 -> "Music/GrabOx/$defaultFile"
+                        OutputFormat.MP4 -> "Movies/GrabOx/$defaultFile"
+                    }
+
+                    Surface(
+                        color = colors.surfaceMuted,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            DetailInfoRow(label = "Artis / Kreator", value = current.creator.ifBlank { "-" })
+                            HorizontalDivider(thickness = 0.5.dp, color = colors.divider)
+                            DetailInfoRow(
+                                label = "Format & Kualitas",
+                                value = "${current.outputFormat.extension.uppercase()} · ${current.qualityLabel}"
+                            )
+                            HorizontalDivider(thickness = 0.5.dp, color = colors.divider)
+                            DetailInfoRow(label = "Nama Berkas", value = defaultFile)
+                            HorizontalDivider(thickness = 0.5.dp, color = colors.divider)
+                            DetailInfoRow(label = "Ukuran", value = sizeText)
+                            HorizontalDivider(thickness = 0.5.dp, color = colors.divider)
+                            DetailInfoRow(label = "Lokasi", value = locationText)
+                            HorizontalDivider(thickness = 0.5.dp, color = colors.divider)
+                            DetailInfoRow(label = "Waktu", value = timeText)
+                        }
+                    }
+
+                    Text(
+                        text = current.canonicalUrl,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+
+                    if (current.status == JobStatus.FAILED && !current.errorMessage.isNullOrBlank()) {
+                        Surface(
+                            color = colors.errorContainer,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = current.errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onError,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        TactileTintedButton(
+                            label = "Tutup",
+                            onClick = onDismiss,
+                            modifier = Modifier.weight(1f)
+                        )
+                        when {
+                            current.status == JobStatus.COMPLETED && !current.outputUriString.isNullOrBlank() -> {
+                                TactilePrimaryButton(
+                                    label = "Buka Berkas",
+                                    enabled = true,
+                                    onClick = { onOpenMedia(current) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            current.status == JobStatus.FAILED || current.status == JobStatus.CANCELLED -> {
+                                TactilePrimaryButton(
+                                    label = "Coba Lagi",
+                                    enabled = true,
+                                    onClick = { onRetryJob(current) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailInfoRow(label: String, value: String) {
+    val colors = LocalGrabOxColors.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.textSecondary,
+            modifier = Modifier.weight(0.40f)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+            fontWeight = FontWeight.Medium,
+            color = colors.textPrimary,
+            textAlign = TextAlign.End,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(0.60f)
+        )
     }
 }
 

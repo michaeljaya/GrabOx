@@ -54,31 +54,40 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val launchedWithShare = handleIncomingShareIntent(intent)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(
-                android.graphics.Color.TRANSPARENT,
-                android.graphics.Color.TRANSPARENT
-            ),
-            navigationBarStyle = SystemBarStyle.light(
-                android.graphics.Color.TRANSPARENT,
-                android.graphics.Color.TRANSPARENT
-            )
+            statusBarStyle = if (launchedWithShare) {
+                SystemBarStyle.light(
+                    android.graphics.Color.TRANSPARENT,
+                    android.graphics.Color.TRANSPARENT
+                )
+            } else {
+                SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+            },
+            navigationBarStyle = if (launchedWithShare) {
+                SystemBarStyle.light(
+                    android.graphics.Color.TRANSPARENT,
+                    android.graphics.Color.TRANSPARENT
+                )
+            } else {
+                SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+            }
         )
         requestNecessaryRuntimePermissions()
-        val launchedWithShare = handleIncomingShareIntent(intent)
 
         setContent {
             val state by viewModel.uiState.collectAsState()
             var showSplash by rememberSaveable { mutableStateOf(!launchedWithShare) }
 
-            LaunchedEffect(state.isDarkTheme) {
+            LaunchedEffect(showSplash, state.isDarkTheme) {
+                val useDarkBars = showSplash || state.isDarkTheme
                 enableEdgeToEdge(
-                    statusBarStyle = if (state.isDarkTheme) {
+                    statusBarStyle = if (useDarkBars) {
                         SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
                     } else {
                         SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
                     },
-                    navigationBarStyle = if (state.isDarkTheme) {
+                    navigationBarStyle = if (useDarkBars) {
                         SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
                     } else {
                         SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)

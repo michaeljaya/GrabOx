@@ -31,13 +31,19 @@ class YoutubeDlMediaEngine(
     private val initialized = AtomicBoolean(false)
     private val autoUpdateAttempted = AtomicBoolean(false)
     private val engineLock = ReentrantReadWriteLock()
+    private val initLock = Any()
+    private val sessionPreviewCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, MediaPreview>>()
 
     override suspend fun ensureInitialized(): Result<Unit> = withContext(Dispatchers.IO) {
         if (initialized.get()) return@withContext Result.success(Unit)
         runCatching {
-            YoutubeDL.getInstance().init(appContext)
-            FFmpeg.getInstance().init(appContext)
-            initialized.set(true)
+            synchronized(initLock) {
+                if (!initialized.get()) {
+                    YoutubeDL.getInstance().init(appContext)
+                    FFmpeg.getInstance().init(appContext)
+                    initialized.set(true)
+                }
+            }
         }
     }
 
@@ -46,13 +52,27 @@ class YoutubeDlMediaEngine(
         platform: PlatformSource
     ): Result<MediaPreview> = withContext(Dispatchers.IO) {
         runCatching {
-            val response = try {
-                executeMetadataRequest(canonicalUrl, platform, useYoutubeAltClient = false)
-            } catch (firstErr: Throwable) {
-                if (firstErr is InterruptedException || platform != PlatformSource.YOUTUBE) {
-                    throw firstErr
+            val cached = sessionPreviewCache[canonicalUrl]
+            if (cached != null && (System.currentTimeMillis() - cached.first) < SESSION_PREVIEW_CACHE_MS) {
+                val cachedInfoPath = cached.second.cachedInfoJsonPath
+                if (cachedInfoPath == null || File(cachedInfoPath).exists()) {
+                    return@runCatching cached.second
                 }
-                executeMetadataRequest(canonicalUrl, platform, useYoutubeAltClient = true)
+            }
+
+            var usedFastAndroidVr = false
+            val response = if (platform == PlatformSource.YOUTUBE) {
+                try {
+                    // android_vr skips slow QuickJS nsig evaluation for faster preview metadata
+                    executeMetadataRequest(canonicalUrl, platform, useFastAndroidVr = true).also {
+                        usedFastAndroidVr = true
+                    }
+                } catch (firstErr: Throwable) {
+                    if (firstErr is InterruptedException) throw firstErr
+                    executeMetadataRequest(canonicalUrl, platform, useFastAndroidVr = false)
+                }
+            } else {
+                executeMetadataRequest(canonicalUrl, platform, useFastAndroidVr = false)
             }
 
             val rawOut = response.out.trim()
@@ -64,29 +84,32 @@ class YoutubeDlMediaEngine(
             val root = JSONObject(jsonPayload)
             val preview = parseJsonToPreview(root, canonicalUrl, platform)
 
-            // Cache metadata JSON locally so the subsequent download skips re-scraping the webpage
-            val infoFile = writeMetaCacheFile(canonicalUrl, jsonPayload)
-            preview.copy(cachedInfoJsonPath = infoFile?.absolutePath)
+            // Only reuse cached info.json for downloads when extracted with default player clients
+            val infoFile = if (!usedFastAndroidVr) writeMetaCacheFile(canonicalUrl, jsonPayload) else null
+            val readyPreview = preview.copy(cachedInfoJsonPath = infoFile?.absolutePath)
+            sessionPreviewCache[canonicalUrl] = System.currentTimeMillis() to readyPreview
+            readyPreview
         }
     }
 
     private fun executeMetadataRequest(
         canonicalUrl: String,
         platform: PlatformSource,
-        useYoutubeAltClient: Boolean
+        useFastAndroidVr: Boolean
     ): com.yausername.youtubedl_android.YoutubeDLResponse {
         val request = YoutubeDLRequest(canonicalUrl).apply {
             addOption("--dump-single-json")
             addOption("--no-warnings")
             addOption("--skip-download")
             addOption("--no-exec")
+            addOption("--retries", if (useFastAndroidVr) 1 else 2)
             if (platform == PlatformSource.YOUTUBE || platform == PlatformSource.TIKTOK) {
                 addOption("--no-playlist")
             }
-            if (platform == PlatformSource.YOUTUBE && useYoutubeAltClient) {
-                addOption("--extractor-args", "youtube:player_client=android_vr,web")
+            if (platform == PlatformSource.YOUTUBE && useFastAndroidVr) {
+                addOption("--extractor-args", "youtube:player_client=android_vr")
             }
-            addOption("--socket-timeout", 18)
+            addOption("--socket-timeout", if (useFastAndroidVr) 10 else 16)
         }
         return engineLock.read {
             YoutubeDL.getInstance().execute(request, "meta_${System.currentTimeMillis()}")
@@ -115,7 +138,7 @@ class YoutubeDlMediaEngine(
             var lastError: Throwable? = null
             var succeeded = false
 
-            // Stage 1: Fast path via cached info.json if available
+            // Stage 1: Fast path via default client (or cached default-client info.json if available)
             val stage1Request = buildDownloadRequest(
                 job = job,
                 outTemplate = outTemplate,
@@ -131,10 +154,11 @@ class YoutubeDlMediaEngine(
                 succeeded = true
             } catch (e: Throwable) {
                 if (e is InterruptedException) throw e
+                android.util.Log.w("GrabOxEngine", "Stage 1 download failed: ${e.message}")
                 lastError = e
             }
 
-            // Stage 2: Fresh URL recovery without chunked-range header + alt YouTube player client
+            // Stage 2: Fresh default-client recovery without chunked-range header and with relaxed format selection
             if (!succeeded) {
                 cachedInfoFile?.delete()
                 cleanWorkDirExcept(workDir)
@@ -144,7 +168,7 @@ class YoutubeDlMediaEngine(
                     outTemplate = outTemplate,
                     infoJsonPath = null,
                     useChunkedHttp = false,
-                    useYoutubeAltClient = job.platform == PlatformSource.YOUTUBE,
+                    useYoutubeAltClient = false,
                     useRelaxedFormat = true,
                     embedThumbnail = job.outputFormat == OutputFormat.MP3
                 )
@@ -153,14 +177,19 @@ class YoutubeDlMediaEngine(
                     succeeded = true
                 } catch (e: Throwable) {
                     if (e is InterruptedException) throw e
+                    android.util.Log.w("GrabOxEngine", "Stage 2 download failed: ${e.message}")
                     lastError = e
                 }
             }
 
-            // Stage 3: MP3 resilience fallback omitting thumbnail fetch if thumbnail CDN fails
-            if (!succeeded && job.outputFormat == OutputFormat.MP3) {
+            // Stage 3: Fallback using alternate web_safari/mweb/tv clients and skipping thumbnail embed if MP3
+            if (!succeeded) {
                 cleanWorkDirExcept(workDir)
-                onProgress(0f, JobStatus.DOWNLOADING, "Menyelesaikan unduhan audio MP3...")
+                onProgress(
+                    0f,
+                    JobStatus.DOWNLOADING,
+                    if (job.outputFormat == OutputFormat.MP3) "Mencoba jalur cadangan MP3..." else "Mencoba jalur cadangan video..."
+                )
                 val stage3Request = buildDownloadRequest(
                     job = job,
                     outTemplate = outTemplate,
@@ -289,7 +318,7 @@ class YoutubeDlMediaEngine(
                 addOption("--http-chunk-size", "10M")
             }
             if (useYoutubeAltClient && infoJsonPath == null) {
-                addOption("--extractor-args", "youtube:player_client=android_vr,web")
+                addOption("--extractor-args", "youtube:player_client=web_safari,mweb,tv")
             }
             addOption("--socket-timeout", 20)
             addOption("--retries", 3)
@@ -394,6 +423,7 @@ class YoutubeDlMediaEngine(
                     YoutubeDL.UpdateChannel._STABLE
                 )
             }
+            markAutoUpdateChecked()
             val currentVer = getExtractorVersion()?.let { " (v$it)" }.orEmpty()
             when (status) {
                 YoutubeDL.UpdateStatus.DONE -> "Engine yt-dlp diperbarui ke versi stable terbaru$currentVer."
@@ -407,16 +437,37 @@ class YoutubeDlMediaEngine(
         if (!autoUpdateAttempted.compareAndSet(false, true)) {
             return@withContext Result.success(false)
         }
-        runCatching {
-            ensureInitialized().getOrThrow()
-            val status = engineLock.write {
-                YoutubeDL.getInstance().updateYoutubeDL(
+        val prefs = appContext.getSharedPreferences(ENGINE_PREFS, Context.MODE_PRIVATE)
+        val lastCheck = prefs.getLong(KEY_LAST_AUTO_UPDATE_MS, 0L)
+        if ((System.currentTimeMillis() - lastCheck) < AUTO_UPDATE_INTERVAL_MS) {
+            return@withContext Result.success(false)
+        }
+        // Let immediate user interaction (paste + Periksa) run unblocked before holding write lock
+        kotlinx.coroutines.delay(1500L)
+        val lock = engineLock.writeLock()
+        if (!lock.tryLock()) {
+            return@withContext Result.success(false)
+        }
+        try {
+            runCatching {
+                ensureInitialized().getOrThrow()
+                val status = YoutubeDL.getInstance().updateYoutubeDL(
                     appContext,
                     YoutubeDL.UpdateChannel._STABLE
                 )
+                markAutoUpdateChecked()
+                status == YoutubeDL.UpdateStatus.DONE
             }
-            status == YoutubeDL.UpdateStatus.DONE
+        } finally {
+            lock.unlock()
         }
+    }
+
+    private fun markAutoUpdateChecked() {
+        appContext.getSharedPreferences(ENGINE_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_AUTO_UPDATE_MS, System.currentTimeMillis())
+            .apply()
     }
 
     private fun parseJsonToPreview(
@@ -648,5 +699,9 @@ class YoutubeDlMediaEngine(
 
     private companion object {
         const val INFO_CACHE_MAX_AGE_MS = 20L * 60L * 1000L
+        const val SESSION_PREVIEW_CACHE_MS = 5L * 60L * 1000L
+        const val AUTO_UPDATE_INTERVAL_MS = 6L * 60L * 60L * 1000L
+        const val ENGINE_PREFS = "grabox_engine_prefs"
+        const val KEY_LAST_AUTO_UPDATE_MS = "last_auto_update_check_ms"
     }
 }

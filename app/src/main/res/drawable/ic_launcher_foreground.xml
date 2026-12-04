@@ -4,19 +4,28 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Blue letter G -->
     <path
         android:fillColor="#00000000"
         android:strokeColor="#4DA3FF"
-        android:strokeWidth="4.5"
-        android:strokeLineJoin="miter"
-        android:pathData="M28,28 H80 V80 H28 Z" />
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M37.5,47.5 C35.8,45.2 33.4,44.2 30.8,44.2 C26.6,44.2 24.0,48.2 24.0,54.0 C24.0,59.8 26.6,63.8 31.2,63.8 C35.5,63.8 38.0,60.6 38.0,55.8 L32.2,55.8" />
+    <!-- Blue letter O -->
     <path
-        android:fillColor="#4DA3FF"
-        android:pathData="M68,28 H80 V40 Z" />
+        android:fillColor="#00000000"
+        android:strokeColor="#4DA3FF"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M50.0,44.2 C54.2,44.2 57.0,48.3 57.0,54.0 C57.0,59.7 54.2,63.8 50.0,63.8 C45.8,63.8 43.0,59.7 43.0,54.0 C43.0,48.3 45.8,44.2 50.0,44.2 Z" />
+    <!-- White download arrow + base bar next to GO -->
     <path
-        android:fillColor="#F5F5F7"
-        android:pathData="M51,44 H37 V64 H51 V53 H44 V57 H47 V60 H41 V48 H51 Z" />
-    <path
-        android:fillColor="#F5F5F7"
-        android:pathData="M56,44 H71 V64 H56 Z M60,48 V60 H67 V48 Z" />
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M74.5,43.5 L74.5,58.2 M68.0,52.2 L74.5,58.7 L81.0,52.2 M66.5,64.0 L82.5,64.0" />
 </vector>

@@ -23,6 +23,7 @@ import com.grabox.downloader.domain.JobStatus
 import com.grabox.downloader.domain.MediaEngine
 import com.grabox.downloader.domain.MediaPreview
 import com.grabox.downloader.domain.OutputFormat
+import com.grabox.downloader.domain.PlatformSource
 import com.grabox.downloader.domain.UrlValidationResult
 import com.grabox.downloader.domain.UrlValidator
 import com.grabox.downloader.domain.VideoQualityOption
@@ -43,7 +44,10 @@ import java.util.UUID
 
 sealed interface PreviewPanelState {
     data object Empty : PreviewPanelState
-    data class Loading(val canonicalUrl: String) : PreviewPanelState
+    data class Loading(
+        val canonicalUrl: String,
+        val platform: PlatformSource? = null
+    ) : PreviewPanelState
     data class Error(
         val code: GrabOxErrorCode,
         val message: String,
@@ -171,7 +175,10 @@ class GrabOxViewModel(
                 _uiState.update {
                     it.copy(
                         urlInput = validation.canonicalUrl,
-                        previewState = PreviewPanelState.Loading(validation.canonicalUrl)
+                        previewState = PreviewPanelState.Loading(
+                            canonicalUrl = validation.canonicalUrl,
+                            platform = validation.platform
+                        )
                     )
                 }
                 metadataJob = viewModelScope.launch {

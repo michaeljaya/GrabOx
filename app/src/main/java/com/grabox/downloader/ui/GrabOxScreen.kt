@@ -45,6 +45,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -84,7 +85,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -96,6 +99,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -111,6 +115,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -144,7 +149,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+private val LocalImeBottomPx = compositionLocalOf { 0 }
+private val LocalViewportHeightPx = compositionLocalOf { 0 }
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun GrabOxScreen(
     state: GrabOxUiState,
@@ -200,6 +208,8 @@ fun GrabOxScreen(
                 )
             }
         ) { innerPadding ->
+            val outerDensity = LocalDensity.current
+            val imeBottomPx = WindowInsets.ime.getBottom(outerDensity)
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
@@ -207,6 +217,11 @@ fun GrabOxScreen(
                     .navigationBarsPadding()
                     .imePadding()
             ) {
+                val viewportHeightPx = with(outerDensity) { maxHeight.roundToPx() }
+                CompositionLocalProvider(
+                    LocalImeBottomPx provides imeBottomPx,
+                    LocalViewportHeightPx provides viewportHeightPx
+                ) {
                 val isWideLayout = maxWidth >= 720.dp
                 val scrollState = rememberScrollState()
                 val scrollTopMarginPx = with(LocalDensity.current) { 8.dp.roundToPx() }
@@ -371,7 +386,8 @@ fun GrabOxScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(16.dp))
+                    Spacer(modifier = Modifier.height(if (imeBottomPx > 0) 140.dp else 16.dp))
+                }
                 }
 
                 // Floating top notification overlay so closing never shifts scroll position
@@ -484,18 +500,12 @@ private fun GrabOxTopBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            GrabOxMark(isDarkTheme = isDarkTheme)
-            Text(
-                text = "GrabOx",
-                style = MaterialTheme.typography.headlineSmall,
-                color = colors.textPrimary,
-                modifier = Modifier.semantics { heading() }
-            )
-        }
+        Text(
+            text = "GrabOx",
+            style = MaterialTheme.typography.headlineSmall,
+            color = colors.textPrimary,
+            modifier = Modifier.semantics { heading() }
+        )
 
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -541,42 +551,6 @@ private fun GrabOxTopBar(
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun GrabOxMark(isDarkTheme: Boolean) {
-    val colors = LocalGrabOxColors.current
-    val badgeBg by animateColorAsState(
-        targetValue = if (isDarkTheme) Color(0xFF0D192D) else colors.surface,
-        animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
-        label = "brandBadgeBg"
-    )
-    val badgeText by animateColorAsState(
-        targetValue = if (isDarkTheme) Color.White else colors.accentPrimary,
-        animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
-        label = "brandBadgeText"
-    )
-    Surface(
-        color = badgeBg,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.8.dp, colors.accentPrimary)
-    ) {
-        Box(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = "GO",
-                style = MaterialTheme.typography.labelLarge.copy(
-                    fontSize = 15.sp,
-                    lineHeight = 18.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = (-0.5).sp
-                ),
-                color = badgeText
-            )
         }
     }
 }
@@ -638,6 +612,7 @@ private fun UrlInputCard(
     val colors = LocalGrabOxColors.current
     val clipboard = LocalClipboardManager.current
     val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val urlFocusRequester = remember { FocusRequester() }
     val urlBoxInteraction = remember { MutableInteractionSource() }
 
@@ -667,6 +642,7 @@ private fun UrlInputCard(
                         indication = null
                     ) {
                         urlFocusRequester.requestFocus()
+                        keyboardController?.show()
                     }
             ) {
                 Row(
@@ -675,10 +651,15 @@ private fun UrlInputCard(
                         .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val inputTextStyle = MaterialTheme.typography.bodyLarge.copy(
+                        fontSize = 15.sp,
+                        lineHeight = 22.sp,
+                        color = colors.textPrimary
+                    )
                     BasicTextField(
                         value = urlInput,
                         onValueChange = onUrlChange,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.textPrimary),
+                        textStyle = inputTextStyle,
                         cursorBrush = SolidColor(colors.accentPrimary),
                         singleLine = false,
                         maxLines = 3,
@@ -699,13 +680,14 @@ private fun UrlInputCard(
                         decorationBox = { innerTextField ->
                             Box(
                                 modifier = Modifier.fillMaxWidth(),
-                                contentAlignment = Alignment.CenterStart
+                                contentAlignment = Alignment.TopStart
                             ) {
                                 if (urlInput.isEmpty()) {
                                     Text(
                                         text = "Tempel tautan YouTube, Instagram, atau TikTok",
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        color = colors.textSecondary
+                                        style = inputTextStyle,
+                                        color = colors.textSecondary,
+                                        modifier = Modifier.padding(start = 3.dp)
                                     )
                                 }
                                 innerTextField()
@@ -1355,10 +1337,42 @@ private fun MetadataInputField(
 ) {
     val colors = LocalGrabOxColors.current
     val density = LocalDensity.current
-    val coroutineScope = rememberCoroutineScope()
+    val localFocusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val imeBottomPx = LocalImeBottomPx.current
+    val viewportHeightPx = LocalViewportHeightPx.current
     val focusRequester = remember { FocusRequester() }
     val bringIntoViewRequester = remember { BringIntoViewRequester() }
     var fieldSizePx by remember { mutableStateOf(IntSize.Zero) }
+    var isFieldFocused by remember { mutableStateOf(false) }
+
+    // Re-center after IME height animation, keyboard accessory bar, and BasicTextField internal cursor bringIntoView settle
+    LaunchedEffect(isFieldFocused, imeBottomPx, viewportHeightPx) {
+        if (!isFieldFocused) return@LaunchedEffect
+        val padCapPx = with(density) { 160.dp.toPx() }
+        suspend fun centerFieldInViewport() {
+            val targetW = fieldSizePx.width.toFloat().coerceAtLeast(1f)
+            val targetH = fieldSizePx.height.toFloat().coerceAtLeast(1f)
+            val availableMargin = (viewportHeightPx - targetH).coerceAtLeast(0f)
+            val safePad = if (availableMargin > 0f) {
+                (availableMargin * 0.5f).coerceAtMost(padCapPx)
+            } else {
+                0f
+            }
+            bringIntoViewRequester.bringIntoView(
+                Rect(
+                    left = 0f,
+                    top = -safePad,
+                    right = targetW,
+                    bottom = targetH + safePad
+                )
+            )
+        }
+        delay(if (imeBottomPx > 0) 140L else 280L)
+        centerFieldInViewport()
+        delay(180L)
+        centerFieldInViewport()
+    }
 
     Column(
         modifier = Modifier
@@ -1403,6 +1417,7 @@ private fun MetadataInputField(
                     indication = null
                 ) {
                     focusRequester.requestFocus()
+                    keyboardController?.show()
                 }
         ) {
             Row(
@@ -1411,35 +1426,28 @@ private fun MetadataInputField(
                     .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val metaTextStyle = MaterialTheme.typography.bodyLarge.copy(
+                    fontSize = 15.sp,
+                    lineHeight = 22.sp,
+                    color = colors.textPrimary
+                )
                 BasicTextField(
                     value = value,
                     onValueChange = onValueChange,
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.textPrimary),
+                    textStyle = metaTextStyle,
                     cursorBrush = SolidColor(colors.accentPrimary),
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = imeAction),
-                    keyboardActions = KeyboardActions(onDone = { onDone() }),
+                    keyboardActions = KeyboardActions(
+                        onNext = { localFocusManager.moveFocus(FocusDirection.Next) },
+                        onDone = { onDone() }
+                    ),
                     modifier = Modifier
                         .weight(1f)
                         .padding(vertical = 10.dp)
                         .focusRequester(focusRequester)
                         .onFocusChanged { focusState ->
-                            if (focusState.isFocused) {
-                                coroutineScope.launch {
-                                    delay(240L)
-                                    val padPx = with(density) { 112.dp.toPx() }
-                                    val targetW = fieldSizePx.width.toFloat().coerceAtLeast(1f)
-                                    val targetH = fieldSizePx.height.toFloat().coerceAtLeast(1f)
-                                    bringIntoViewRequester.bringIntoView(
-                                        Rect(
-                                            left = 0f,
-                                            top = -padPx,
-                                            right = targetW,
-                                            bottom = targetH + padPx
-                                        )
-                                    )
-                                }
-                            }
+                            isFieldFocused = focusState.isFocused
                         },
                     decorationBox = { innerTextField ->
                         Box(
@@ -1449,8 +1457,11 @@ private fun MetadataInputField(
                             if (value.text.isEmpty()) {
                                 Text(
                                     text = placeholder,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = colors.textSecondary
+                                    style = metaTextStyle,
+                                    color = colors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(start = 3.dp)
                                 )
                             }
                             innerTextField()

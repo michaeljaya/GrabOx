@@ -147,10 +147,7 @@ class MainActivity : ComponentActivity() {
                         enter = fadeIn(tween(120)),
                         exit = fadeOut(tween(320))
                     ) {
-                        GrabOxSplashOverlay(
-                            isDarkTheme = state.isDarkTheme,
-                            onFinished = { showSplash = false }
-                        )
+                        GrabOxSplashOverlay(onFinished = { showSplash = false })
                     }
                 }
             }

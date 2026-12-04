@@ -3,6 +3,7 @@ package com.grabox.downloader
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -55,22 +56,26 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val launchedWithShare = handleIncomingShareIntent(intent)
+        val initialDarkTheme = (application as GrabOxApplication).historyStore.loadDarkModePreference()
+        window.setBackgroundDrawable(
+            ColorDrawable(if (initialDarkTheme) 0xFF050507.toInt() else 0xFFF2F2F7.toInt())
+        )
         enableEdgeToEdge(
-            statusBarStyle = if (launchedWithShare) {
+            statusBarStyle = if (initialDarkTheme) {
+                SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+            } else {
                 SystemBarStyle.light(
                     android.graphics.Color.TRANSPARENT,
                     android.graphics.Color.TRANSPARENT
                 )
-            } else {
-                SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
             },
-            navigationBarStyle = if (launchedWithShare) {
+            navigationBarStyle = if (initialDarkTheme) {
+                SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+            } else {
                 SystemBarStyle.light(
                     android.graphics.Color.TRANSPARENT,
                     android.graphics.Color.TRANSPARENT
                 )
-            } else {
-                SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
             }
         )
         requestNecessaryRuntimePermissions()
@@ -79,8 +84,20 @@ class MainActivity : ComponentActivity() {
             val state by viewModel.uiState.collectAsState()
             var showSplash by rememberSaveable { mutableStateOf(!launchedWithShare) }
 
-            LaunchedEffect(showSplash, state.isDarkTheme) {
-                val useDarkBars = showSplash || state.isDarkTheme
+            LaunchedEffect(state.isDarkTheme) {
+                val useDarkBars = state.isDarkTheme
+                window.setBackgroundDrawable(
+                    ColorDrawable(if (useDarkBars) 0xFF050507.toInt() else 0xFFF2F2F7.toInt())
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    runCatching {
+                        val uiModeManager = getSystemService(android.app.UiModeManager::class.java)
+                        uiModeManager?.setApplicationNightMode(
+                            if (useDarkBars) android.app.UiModeManager.MODE_NIGHT_YES
+                            else android.app.UiModeManager.MODE_NIGHT_NO
+                        )
+                    }
+                }
                 enableEdgeToEdge(
                     statusBarStyle = if (useDarkBars) {
                         SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -130,7 +147,10 @@ class MainActivity : ComponentActivity() {
                         enter = fadeIn(tween(120)),
                         exit = fadeOut(tween(320))
                     ) {
-                        GrabOxSplashOverlay(onFinished = { showSplash = false })
+                        GrabOxSplashOverlay(
+                            isDarkTheme = state.isDarkTheme,
+                            onFinished = { showSplash = false }
+                        )
                     }
                 }
             }

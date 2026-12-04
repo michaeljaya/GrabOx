@@ -58,6 +58,7 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -82,8 +83,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -102,6 +101,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -548,15 +548,24 @@ private fun GrabOxTopBar(
 @Composable
 private fun GrabOxMark(isDarkTheme: Boolean) {
     val colors = LocalGrabOxColors.current
+    val badgeBg by animateColorAsState(
+        targetValue = if (isDarkTheme) Color(0xFF0D192D) else colors.surface,
+        animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+        label = "brandBadgeBg"
+    )
+    val badgeText by animateColorAsState(
+        targetValue = if (isDarkTheme) Color.White else colors.accentPrimary,
+        animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+        label = "brandBadgeText"
+    )
     Surface(
-        color = Color(0xFF000000),
+        color = badgeBg,
         shape = RoundedCornerShape(10.dp),
-        border = if (isDarkTheme) BorderStroke(1.dp, colors.divider) else null
+        border = BorderStroke(1.8.dp, colors.accentPrimary)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        Box(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center
         ) {
             Text(
                 text = "GO",
@@ -566,13 +575,7 @@ private fun GrabOxMark(isDarkTheme: Boolean) {
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = (-0.5).sp
                 ),
-                color = Color(0xFF4DA3FF)
-            )
-            Icon(
-                painter = painterResource(id = R.drawable.ic_download),
-                contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.size(16.dp)
+                color = badgeText
             )
         }
     }
@@ -635,6 +638,8 @@ private fun UrlInputCard(
     val colors = LocalGrabOxColors.current
     val clipboard = LocalClipboardManager.current
     val focusManager = LocalFocusManager.current
+    val urlFocusRequester = remember { FocusRequester() }
+    val urlBoxInteraction = remember { MutableInteractionSource() }
 
     Surface(
         color = colors.surface,
@@ -652,19 +657,62 @@ private fun UrlInputCard(
                 modifier = Modifier.semantics { heading() }
             )
 
-            TextField(
-                value = urlInput,
-                onValueChange = onUrlChange,
+            Surface(
+                color = colors.surfaceMuted,
+                shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp)),
-                placeholder = {
-                    Text(
-                        text = "Tempel tautan YouTube, Instagram, atau TikTok",
-                        color = colors.textSecondary
+                    .clickable(
+                        interactionSource = urlBoxInteraction,
+                        indication = null
+                    ) {
+                        urlFocusRequester.requestFocus()
+                    }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    BasicTextField(
+                        value = urlInput,
+                        onValueChange = onUrlChange,
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.textPrimary),
+                        cursorBrush = SolidColor(colors.accentPrimary),
+                        singleLine = false,
+                        maxLines = 3,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            imeAction = ImeAction.Search
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onSearch = {
+                                focusManager.clearFocus()
+                                onAnalyzeUrl()
+                            }
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(vertical = 10.dp)
+                            .focusRequester(urlFocusRequester),
+                        decorationBox = { innerTextField ->
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                if (urlInput.isEmpty()) {
+                                    Text(
+                                        text = "Tempel tautan YouTube, Instagram, atau TikTok",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = colors.textSecondary
+                                    )
+                                }
+                                innerTextField()
+                            }
+                        }
                     )
-                },
-                trailingIcon = {
+
                     if (urlInput.isNotEmpty()) {
                         IconButton(
                             onClick = onClearUrl,
@@ -676,32 +724,11 @@ private fun UrlInputCard(
                                 tint = colors.textSecondary
                             )
                         }
+                    } else {
+                        Spacer(modifier = Modifier.size(width = 10.dp, height = 48.dp))
                     }
-                },
-                singleLine = false,
-                maxLines = 3,
-                shape = RoundedCornerShape(14.dp),
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Uri,
-                    imeAction = ImeAction.Search
-                ),
-                keyboardActions = KeyboardActions(
-                    onSearch = {
-                        focusManager.clearFocus()
-                        onAnalyzeUrl()
-                    }
-                ),
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = colors.surfaceMuted,
-                    unfocusedContainerColor = colors.surfaceMuted,
-                    focusedIndicatorColor = Color.Transparent,
-                    unfocusedIndicatorColor = Color.Transparent,
-                    disabledIndicatorColor = Color.Transparent,
-                    focusedTextColor = colors.textPrimary,
-                    unfocusedTextColor = colors.textPrimary,
-                    cursorColor = colors.accentPrimary
-                )
-            )
+                }
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1365,38 +1392,72 @@ private fun MetadataInputField(
             }
         }
 
-        TextField(
-            value = value,
-            onValueChange = onValueChange,
+        val fieldBoxInteraction = remember { MutableInteractionSource() }
+        Surface(
+            color = colors.surfaceMuted,
+            shape = RoundedCornerShape(14.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .focusRequester(focusRequester)
-                .onFocusChanged { focusState ->
-                    if (focusState.isFocused) {
-                        coroutineScope.launch {
-                            delay(240L)
-                            val padPx = with(density) { 112.dp.toPx() }
-                            val targetW = fieldSizePx.width.toFloat().coerceAtLeast(1f)
-                            val targetH = fieldSizePx.height.toFloat().coerceAtLeast(1f)
-                            bringIntoViewRequester.bringIntoView(
-                                Rect(
-                                    left = 0f,
-                                    top = -padPx,
-                                    right = targetW,
-                                    bottom = targetH + padPx
+                .clickable(
+                    interactionSource = fieldBoxInteraction,
+                    indication = null
+                ) {
+                    focusRequester.requestFocus()
+                }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.textPrimary),
+                    cursorBrush = SolidColor(colors.accentPrimary),
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = imeAction),
+                    keyboardActions = KeyboardActions(onDone = { onDone() }),
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(vertical = 10.dp)
+                        .focusRequester(focusRequester)
+                        .onFocusChanged { focusState ->
+                            if (focusState.isFocused) {
+                                coroutineScope.launch {
+                                    delay(240L)
+                                    val padPx = with(density) { 112.dp.toPx() }
+                                    val targetW = fieldSizePx.width.toFloat().coerceAtLeast(1f)
+                                    val targetH = fieldSizePx.height.toFloat().coerceAtLeast(1f)
+                                    bringIntoViewRequester.bringIntoView(
+                                        Rect(
+                                            left = 0f,
+                                            top = -padPx,
+                                            right = targetW,
+                                            bottom = targetH + padPx
+                                        )
+                                    )
+                                }
+                            }
+                        },
+                    decorationBox = { innerTextField ->
+                        Box(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            if (value.text.isEmpty()) {
+                                Text(
+                                    text = placeholder,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = colors.textSecondary
                                 )
-                            )
+                            }
+                            innerTextField()
                         }
                     }
-                },
-            placeholder = {
-                Text(
-                    text = placeholder,
-                    color = colors.textSecondary
                 )
-            },
-            trailingIcon = {
+
                 if (value.text.isNotEmpty()) {
                     IconButton(
                         onClick = {
@@ -1411,23 +1472,11 @@ private fun MetadataInputField(
                             tint = colors.textSecondary
                         )
                     }
+                } else {
+                    Spacer(modifier = Modifier.size(width = 10.dp, height = 48.dp))
                 }
-            },
-            singleLine = true,
-            shape = RoundedCornerShape(14.dp),
-            keyboardOptions = KeyboardOptions(imeAction = imeAction),
-            keyboardActions = KeyboardActions(onDone = { onDone() }),
-            colors = TextFieldDefaults.colors(
-                focusedContainerColor = colors.surfaceMuted,
-                unfocusedContainerColor = colors.surfaceMuted,
-                focusedIndicatorColor = Color.Transparent,
-                unfocusedIndicatorColor = Color.Transparent,
-                disabledIndicatorColor = Color.Transparent,
-                focusedTextColor = colors.textPrimary,
-                unfocusedTextColor = colors.textPrimary,
-                cursorColor = colors.accentPrimary
-            )
-        )
+            }
+        }
 
         if (caption != null) {
             Text(

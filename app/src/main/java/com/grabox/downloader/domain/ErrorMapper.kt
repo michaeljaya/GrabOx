@@ -42,6 +42,10 @@ object ErrorMapper {
                 GrabOxErrorCode.ERR_STORAGE_LOW,
                 "Gagal menyimpan berkas ke folder Music/Movies perangkat. Periksa izin dan ruang penyimpanan."
             )
+            "permission denied" in lower || "eacces" in lower -> MappedError(
+                GrabOxErrorCode.ERR_STORAGE_LOW,
+                "Izin penyimpanan ditolak. Berikan izin penyimpanan untuk menyimpan berkas."
+            )
             "no space left" in lower || "enospc" in lower -> MappedError(
                 GrabOxErrorCode.ERR_STORAGE_LOW,
                 "Ruang penyimpanan perangkat hampir habis. Kosongkan ruang lalu coba lagi."

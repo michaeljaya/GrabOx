@@ -46,6 +46,11 @@ class DownloadForegroundService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onDestroy() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        super.onDestroy()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
@@ -64,10 +69,8 @@ class DownloadForegroundService : Service() {
                 putExtra(EXTRA_DETAIL, detail)
                 putExtra(EXTRA_PROGRESS, progressPercent)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
                 context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
             }
         }
 
@@ -79,18 +82,16 @@ class DownloadForegroundService : Service() {
         }
 
         private fun ensureChannel(context: Context) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val manager = context.getSystemService(NotificationManager::class.java)
-                if (manager?.getNotificationChannel(CHANNEL_ID) == null) {
-                    val channel = NotificationChannel(
-                        CHANNEL_ID,
-                        "Unduhan GrabOx",
-                        NotificationManager.IMPORTANCE_LOW
-                    ).apply {
-                        description = "Menampilkan progres unduhan MP3 dan MP4 di latar belakang"
-                    }
-                    manager?.createNotificationChannel(channel)
+            val manager = context.getSystemService(NotificationManager::class.java)
+            if (manager?.getNotificationChannel(CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "Unduhan GrabOx",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Menampilkan progres unduhan MP3 dan MP4 di latar belakang"
                 }
+                manager?.createNotificationChannel(channel)
             }
         }
 

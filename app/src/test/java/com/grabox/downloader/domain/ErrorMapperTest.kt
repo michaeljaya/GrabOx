@@ -31,6 +31,10 @@ class ErrorMapperTest {
             GrabOxErrorCode.ERR_STORAGE_LOW,
             ErrorMapper.mapExtractorException("Gagal membuat entri MediaStore di Music/GrabOx", isDuringDownload = true).code
         )
+        assertEquals(
+            GrabOxErrorCode.ERR_STORAGE_LOW,
+            ErrorMapper.mapExtractorException("open failed: EACCES (Permission denied)", isDuringDownload = true).code
+        )
         val dlFallback = ErrorMapper.mapExtractorException("Unexpected stream hiccup", isDuringDownload = true)
         assertEquals(GrabOxErrorCode.ERR_UNKNOWN, dlFallback.code)
     }

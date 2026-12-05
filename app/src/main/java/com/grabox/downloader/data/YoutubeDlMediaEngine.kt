@@ -12,7 +12,10 @@ import com.grabox.downloader.domain.VideoQualityOption
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -22,7 +25,11 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -35,7 +42,10 @@ class YoutubeDlMediaEngine(
     private val autoUpdateAttempted = AtomicBoolean(false)
     private val engineLock = ReentrantReadWriteLock()
     private val initLock = Any()
-    private val sessionPreviewCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, MediaPreview>>()
+    private val sessionPreviewCache = ConcurrentHashMap<String, Pair<Long, MediaPreview>>()
+    private val cancelledJobIds = ConcurrentHashMap.newKeySet<String>()
+    private val metaProcessCounter = AtomicLong(0L)
+    private val activeMetaProcessId = AtomicReference<String?>(null)
 
     override suspend fun ensureInitialized(): Result<Unit> = withContext(Dispatchers.IO) {
         if (initialized.get()) return@withContext Result.success(Unit)
@@ -74,17 +84,23 @@ class YoutubeDlMediaEngine(
                         socketTimeoutSeconds = 12
                     )
                     if (shouldRetryYoutubeWithDefaultClients(platform, fastResult.first.videoQualities)) {
+                        currentCoroutineContext().ensureActive()
                         runCatching {
                             pickRicherPreviewResult(fastResult, fetchDefaultPreview(canonicalUrl, platform))
                         }.getOrElse { fallbackErr ->
-                            if (fallbackErr is InterruptedException) throw fallbackErr
+                            if (fallbackErr is InterruptedException || fallbackErr is CancellationException) {
+                                throw fallbackErr
+                            }
                             fastResult
                         }
                     } else {
                         fastResult
                     }
                 } catch (firstErr: Throwable) {
-                    if (firstErr is InterruptedException) throw firstErr
+                    if (firstErr is InterruptedException || firstErr is CancellationException) {
+                        throw firstErr
+                    }
+                    currentCoroutineContext().ensureActive()
                     fetchDefaultPreview(canonicalUrl, platform)
                 }
             } else {
@@ -154,8 +170,23 @@ class YoutubeDlMediaEngine(
             }
             addOption("--socket-timeout", socketTimeoutSeconds)
         }
-        return engineLock.read {
-            YoutubeDL.getInstance().execute(request, "meta_${System.currentTimeMillis()}")
+        val processId = "grabox_meta_${metaProcessCounter.incrementAndGet()}"
+        activeMetaProcessId.getAndSet(processId)?.let { staleId ->
+            runCatching { YoutubeDL.getInstance().destroyProcessById(staleId) }
+        }
+        return try {
+            engineLock.read {
+                YoutubeDL.getInstance().execute(request, processId)
+            }
+        } finally {
+            activeMetaProcessId.compareAndSet(processId, null)
+        }
+    }
+
+    private suspend fun checkNotCancelled(jobId: String) {
+        currentCoroutineContext().ensureActive()
+        if (cancelledJobIds.contains(jobId)) {
+            throw CancellationException("Unduhan dibatalkan oleh pengguna.")
         }
     }
 
@@ -164,106 +195,121 @@ class YoutubeDlMediaEngine(
         workDir: File,
         onProgress: (progressPercent: Float, status: JobStatus, detail: String) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            workDir.mkdirs()
-            val outTemplate = File(workDir, "media_%(id)s.%(ext)s").absolutePath
+        cancelledJobIds.remove(job.id)
+        try {
+            runCatching {
+                checkNotCancelled(job.id)
+                workDir.mkdirs()
+                val outTemplate = File(workDir, "media_%(id)s.%(ext)s").absolutePath
 
-            val cachedInfoFile = job.cachedInfoJsonPath
-                ?.let { File(it) }
-                ?.takeIf {
-                    it.exists() &&
-                        it.length() > 0L &&
-                        (System.currentTimeMillis() - it.lastModified()) < INFO_CACHE_MAX_AGE_MS
-                }
+                val cachedInfoFile = job.cachedInfoJsonPath
+                    ?.let { File(it) }
+                    ?.takeIf {
+                        it.exists() &&
+                            it.length() > 0L &&
+                            (System.currentTimeMillis() - it.lastModified()) < INFO_CACHE_MAX_AGE_MS
+                    }
 
-            onProgress(0f, JobStatus.DOWNLOADING, "Memulai unduhan dari ${job.platform.displayName}...")
+                onProgress(0f, JobStatus.DOWNLOADING, "Memulai unduhan dari ${job.platform.displayName}...")
 
-            var lastError: Throwable? = null
-            var succeeded = false
+                var lastError: Throwable? = null
+                var succeeded = false
 
-            // Stage 1: Fast path via default client (or cached default-client info.json if available)
-            val stage1Request = buildDownloadRequest(
-                job = job,
-                outTemplate = outTemplate,
-                infoJsonPath = cachedInfoFile?.absolutePath,
-                useChunkedHttp = job.platform == PlatformSource.YOUTUBE,
-                useYoutubeAltClient = false,
-                useRelaxedFormat = false,
-                embedThumbnail = job.outputFormat == OutputFormat.MP3
-            )
-
-            try {
-                runDownloadExecute(stage1Request, job, onProgress)
-                succeeded = true
-            } catch (e: Throwable) {
-                if (e is InterruptedException) throw e
-                android.util.Log.w("GrabOxEngine", "Stage 1 download failed: ${e.message}")
-                lastError = e
-            }
-
-            // Stage 2: Fresh default-client recovery without chunked-range header and with relaxed format selection
-            if (!succeeded) {
-                cachedInfoFile?.delete()
-                cleanWorkDirExcept(workDir)
-                onProgress(0f, JobStatus.FETCHING_STREAM, "Menyegarkan tautan stream...")
-                val stage2Request = buildDownloadRequest(
+                // Stage 1: Fast path via default client (or cached default-client info.json if available)
+                val stage1Request = buildDownloadRequest(
                     job = job,
                     outTemplate = outTemplate,
-                    infoJsonPath = null,
-                    useChunkedHttp = false,
+                    infoJsonPath = cachedInfoFile?.absolutePath,
+                    useChunkedHttp = job.platform == PlatformSource.YOUTUBE,
                     useYoutubeAltClient = false,
-                    useRelaxedFormat = true,
+                    useRelaxedFormat = false,
                     embedThumbnail = job.outputFormat == OutputFormat.MP3
                 )
+
                 try {
-                    runDownloadExecute(stage2Request, job, onProgress)
+                    runDownloadExecute(stage1Request, job, onProgress)
                     succeeded = true
                 } catch (e: Throwable) {
-                    if (e is InterruptedException) throw e
-                    android.util.Log.w("GrabOxEngine", "Stage 2 download failed: ${e.message}")
+                    if (shouldAbortStageAfterError(e, cancelledJobIds.contains(job.id), currentCoroutineContext())) {
+                        throw CancellationException("Unduhan dibatalkan oleh pengguna.")
+                    }
+                    android.util.Log.w("GrabOxEngine", "Stage 1 download failed: ${e.message}")
                     lastError = e
                 }
-            }
 
-            // Stage 3: Fallback using alternate web_safari/mweb/tv clients and skipping thumbnail embed if MP3
-            if (!succeeded) {
-                cleanWorkDirExcept(workDir)
-                onProgress(
-                    0f,
-                    JobStatus.DOWNLOADING,
-                    if (job.outputFormat == OutputFormat.MP3) "Mencoba jalur cadangan MP3..." else "Mencoba jalur cadangan video..."
+                // Stage 2: Fresh default-client recovery without chunked-range header and with relaxed format selection
+                if (!succeeded) {
+                    checkNotCancelled(job.id)
+                    cachedInfoFile?.delete()
+                    cleanWorkDirExcept(workDir)
+                    onProgress(0f, JobStatus.FETCHING_STREAM, "Menyegarkan tautan stream...")
+                    val stage2Request = buildDownloadRequest(
+                        job = job,
+                        outTemplate = outTemplate,
+                        infoJsonPath = null,
+                        useChunkedHttp = false,
+                        useYoutubeAltClient = false,
+                        useRelaxedFormat = true,
+                        embedThumbnail = job.outputFormat == OutputFormat.MP3
+                    )
+                    try {
+                        runDownloadExecute(stage2Request, job, onProgress)
+                        succeeded = true
+                    } catch (e: Throwable) {
+                        if (shouldAbortStageAfterError(e, cancelledJobIds.contains(job.id), currentCoroutineContext())) {
+                            throw CancellationException("Unduhan dibatalkan oleh pengguna.")
+                        }
+                        android.util.Log.w("GrabOxEngine", "Stage 2 download failed: ${e.message}")
+                        lastError = e
+                    }
+                }
+
+                // Stage 3: Fallback using alternate web_safari/mweb/tv clients and skipping thumbnail embed if MP3
+                if (!succeeded) {
+                    checkNotCancelled(job.id)
+                    cleanWorkDirExcept(workDir)
+                    onProgress(
+                        0f,
+                        JobStatus.DOWNLOADING,
+                        if (job.outputFormat == OutputFormat.MP3) "Mencoba jalur cadangan MP3..." else "Mencoba jalur cadangan video..."
+                    )
+                    val stage3Request = buildDownloadRequest(
+                        job = job,
+                        outTemplate = outTemplate,
+                        infoJsonPath = null,
+                        useChunkedHttp = false,
+                        useYoutubeAltClient = job.platform == PlatformSource.YOUTUBE,
+                        useRelaxedFormat = true,
+                        embedThumbnail = false
+                    )
+                    runDownloadExecute(stage3Request, job, onProgress)
+                    succeeded = true
+                }
+
+                if (!succeeded) {
+                    throw lastError ?: IOException("Gagal menyelesaikan unduhan media.")
+                }
+
+                checkNotCancelled(job.id)
+                val expectedExt = job.outputFormat.extension
+                val producedFile = workDir.listFiles()
+                    ?.filter { it.isFile && it.length() > 0L && it.extension.equals(expectedExt, ignoreCase = true) }
+                    ?.maxByOrNull { it.lastModified() }
+                    ?: throw IOException("Berkas hasil .$expectedExt tidak ditemukan setelah FFmpeg selesai.")
+
+                applyCustomMetadataTags(
+                    inputFile = producedFile,
+                    title = job.title,
+                    artist = job.creator,
+                    outputFormat = job.outputFormat,
+                    thumbnailUrl = job.thumbnailUrl,
+                    workDir = workDir
                 )
-                val stage3Request = buildDownloadRequest(
-                    job = job,
-                    outTemplate = outTemplate,
-                    infoJsonPath = null,
-                    useChunkedHttp = false,
-                    useYoutubeAltClient = job.platform == PlatformSource.YOUTUBE,
-                    useRelaxedFormat = true,
-                    embedThumbnail = false
-                )
-                runDownloadExecute(stage3Request, job, onProgress)
-                succeeded = true
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
             }
-
-            if (!succeeded) {
-                throw lastError ?: IOException("Gagal menyelesaikan unduhan media.")
-            }
-
-            val expectedExt = job.outputFormat.extension
-            val producedFile = workDir.listFiles()
-                ?.filter { it.isFile && it.length() > 0L && it.extension.equals(expectedExt, ignoreCase = true) }
-                ?.maxByOrNull { it.lastModified() }
-                ?: throw IOException("Berkas hasil .$expectedExt tidak ditemukan setelah FFmpeg selesai.")
-
-            applyCustomMetadataTags(
-                inputFile = producedFile,
-                title = job.title,
-                artist = job.creator,
-                outputFormat = job.outputFormat,
-                thumbnailUrl = job.thumbnailUrl,
-                workDir = workDir
-            )
+        } finally {
+            cancelledJobIds.remove(job.id)
         }
     }
 
@@ -659,7 +705,7 @@ class YoutubeDlMediaEngine(
                     onProgress(
                         pct,
                         JobStatus.DOWNLOADING,
-                        String.format("Mengunduh %.0f%%%s", pct, etaText)
+                        String.format(Locale.US, "Mengunduh %.0f%%%s", pct, etaText)
                     )
                 }
             }
@@ -667,8 +713,17 @@ class YoutubeDlMediaEngine(
     }
 
     override fun cancelJob(jobId: String) {
+        cancelledJobIds.add(jobId)
         runCatching {
             YoutubeDL.getInstance().destroyProcessById(jobId)
+        }
+    }
+
+    override fun cancelMetadataFetch() {
+        activeMetaProcessId.getAndSet(null)?.let { processId ->
+            runCatching {
+                YoutubeDL.getInstance().destroyProcessById(processId)
+            }
         }
     }
 
@@ -1276,6 +1331,17 @@ class YoutubeDlMediaEngine(
                 j += 2 + segLen
             }
             return false
+        }
+
+        internal fun shouldAbortStageAfterError(
+            error: Throwable,
+            isJobMarkedCancelled: Boolean,
+            coroutineContext: kotlin.coroutines.CoroutineContext
+        ): Boolean {
+            return isJobMarkedCancelled ||
+                error is InterruptedException ||
+                error is CancellationException ||
+                !kotlinx.coroutines.Job.let { coroutineContext[it]?.isActive ?: true }
         }
 
         internal fun shouldRetryYoutubeWithDefaultClients(

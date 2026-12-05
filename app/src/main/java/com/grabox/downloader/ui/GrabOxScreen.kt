@@ -55,6 +55,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
@@ -74,6 +75,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -93,7 +95,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -145,7 +146,6 @@ import com.grabox.downloader.domain.PlatformSource
 import com.grabox.downloader.domain.VideoQualityOption
 import com.grabox.downloader.ui.theme.LocalGrabOxColors
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -186,10 +186,16 @@ fun GrabOxScreen(
     val colors = LocalGrabOxColors.current
     var showInfoSheet by remember { mutableStateOf(false) }
     var selectedJobDetail by remember { mutableStateOf<DownloadJob?>(null) }
+    var latestBannerMessage by remember { mutableStateOf(state.engineBannerMessage) }
+    var latestBannerUpdating by remember { mutableStateOf(state.isUpdatingEngine) }
+    if (state.engineBannerMessage != null) {
+        latestBannerMessage = state.engineBannerMessage
+        latestBannerUpdating = state.isUpdatingEngine
+    }
 
     LaunchedEffect(state.engineBannerMessage, state.isUpdatingEngine) {
         if (state.engineBannerMessage != null && !state.isUpdatingEngine) {
-            delay(4000L)
+            delay(4200L)
             onDismissBanner()
         }
     }
@@ -392,17 +398,32 @@ fun GrabOxScreen(
                 }
                 }
 
-                // Floating top notification overlay so closing never shifts scroll position
+                // Keep last banner message mounted through exit so fade + slide + scale animate out cleanly
                 AnimatedVisibility(
                     visible = state.engineBannerMessage != null,
-                    enter = fadeIn(tween(220)) + slideInVertically(tween(240, easing = FastOutSlowInEasing)) { -it / 2 },
-                    exit = fadeOut(tween(180)) + slideOutVertically(tween(180)) { -it / 2 },
+                    enter = fadeIn(tween(260, easing = FastOutSlowInEasing)) +
+                        slideInVertically(
+                            animationSpec = spring(
+                                dampingRatio = 0.85f,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        ) { height -> -(height + height / 4) } +
+                        scaleIn(initialScale = 0.96f, animationSpec = tween(240, easing = FastOutSlowInEasing)),
+                    exit = fadeOut(tween(220, easing = FastOutSlowInEasing)) +
+                        slideOutVertically(
+                            animationSpec = tween(220, easing = FastOutSlowInEasing)
+                        ) { height -> -height } +
+                        scaleOut(targetScale = 0.96f, animationSpec = tween(200, easing = FastOutSlowInEasing)),
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(horizontal = 16.dp, vertical = 10.dp)
                 ) {
-                    state.engineBannerMessage?.let { msg ->
-                        BannerNotice(message = msg, onDismiss = onDismissBanner)
+                    latestBannerMessage?.let { msg ->
+                        BannerNotice(
+                            message = msg,
+                            isUpdating = latestBannerUpdating,
+                            onDismiss = onDismissBanner
+                        )
                     }
                 }
             }
@@ -573,15 +594,25 @@ private fun GrabOxTopBar(
 @Composable
 private fun BannerNotice(
     message: String,
+    isUpdating: Boolean,
     onDismiss: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val isFailure = !isUpdating && message.startsWith("Gagal", ignoreCase = true)
+    val isSuccess = !isUpdating && !isFailure && (
+        message.contains("diperbarui", ignoreCase = true) ||
+            message.contains("terbaru", ignoreCase = true) ||
+            message.contains("selesai", ignoreCase = true)
+        )
+
     Surface(
         color = colors.surface,
         shape = RoundedCornerShape(16.dp),
         shadowElevation = 6.dp,
         border = BorderStroke(0.5.dp, colors.divider),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .widthIn(max = 520.dp)
+            .fillMaxWidth()
     ) {
         Row(
             modifier = Modifier
@@ -590,18 +621,55 @@ private fun BannerNotice(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Info,
-                contentDescription = null,
-                tint = colors.accentPrimary,
-                modifier = Modifier.size(20.dp)
-            )
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = colors.textPrimary,
-                modifier = Modifier.weight(1f)
-            )
+            AnimatedContent(
+                targetState = Triple(isUpdating, isSuccess, isFailure),
+                transitionSpec = {
+                    (fadeIn(tween(200)) + scaleIn(initialScale = 0.88f, animationSpec = tween(200)))
+                        .togetherWith(fadeOut(tween(150)) + scaleOut(targetScale = 0.88f, animationSpec = tween(150)))
+                },
+                label = "bannerStatusIcon"
+            ) { (updating, success, failed) ->
+                when {
+                    updating -> CircularProgressIndicator(
+                        color = colors.accentPrimary,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    success -> Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = colors.onSuccess,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    failed -> Icon(
+                        imageVector = Icons.Rounded.Warning,
+                        contentDescription = null,
+                        tint = colors.onError,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    else -> Icon(
+                        imageVector = Icons.Rounded.Info,
+                        contentDescription = null,
+                        tint = colors.accentPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+            AnimatedContent(
+                targetState = message,
+                transitionSpec = {
+                    (fadeIn(tween(220, easing = FastOutSlowInEasing)) + slideInVertically(tween(220)) { it / 6 })
+                        .togetherWith(fadeOut(tween(150)) + slideOutVertically(tween(150)) { -it / 6 })
+                },
+                modifier = Modifier.weight(1f),
+                label = "bannerMessageText"
+            ) { currentMsg ->
+                Text(
+                    text = currentMsg,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textPrimary
+                )
+            }
             IconButton(
                 onClick = onDismiss,
                 modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
@@ -2488,8 +2556,8 @@ private fun formatDuration(totalSeconds: Int): String {
     val minutes = (totalSeconds % 3600) / 60
     val seconds = totalSeconds % 60
     return if (hours > 0) {
-        String.format("%d:%02d:%02d", hours, minutes, seconds)
+        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
     } else {
-        String.format("%02d:%02d", minutes, seconds)
+        String.format(Locale.US, "%02d:%02d", minutes, seconds)
     }
 }

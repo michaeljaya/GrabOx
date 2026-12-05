@@ -11,6 +11,7 @@ interface MediaEngine {
         onProgress: (progressPercent: Float, status: JobStatus, detail: String) -> Unit
     ): Result<File>
     fun cancelJob(jobId: String)
+    fun cancelMetadataFetch()
     fun getExtractorVersion(): String?
     suspend fun updateExtractor(): Result<String>
     suspend fun autoUpdateStableIfNeeded(): Result<Boolean>

@@ -41,6 +41,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 sealed interface PreviewPanelState {
     data object Empty : PreviewPanelState
@@ -92,7 +93,7 @@ class GrabOxViewModel(
     val uiState: StateFlow<GrabOxUiState> = _uiState.asStateFlow()
 
     private val downloadSemaphore = Semaphore(2)
-    private val activeCoroutines = mutableMapOf<String, Job>()
+    private val activeCoroutines = ConcurrentHashMap<String, Job>()
     private var metadataJob: Job? = null
 
     init {
@@ -133,6 +134,7 @@ class GrabOxViewModel(
 
     fun onClearUrl() {
         metadataJob?.cancel()
+        mediaEngine.cancelMetadataFetch()
         _uiState.update {
             it.copy(urlInput = "", previewState = PreviewPanelState.Empty)
         }
@@ -159,6 +161,7 @@ class GrabOxViewModel(
 
     fun analyzeUrl(rawInput: String) {
         metadataJob?.cancel()
+        mediaEngine.cancelMetadataFetch()
         when (val validation = UrlValidator.validateAndNormalize(rawInput)) {
             is UrlValidationResult.Invalid -> {
                 _uiState.update {
@@ -251,6 +254,7 @@ class GrabOxViewModel(
 
     fun cancelMetadataFetch() {
         metadataJob?.cancel()
+        mediaEngine.cancelMetadataFetch()
         _uiState.update { it.copy(previewState = PreviewPanelState.Empty) }
     }
 
@@ -442,13 +446,14 @@ class GrabOxViewModel(
                 completedAtMillis = System.currentTimeMillis()
             )
         }
-        cleanupJobWorkDir(jobId)
         syncForegroundService()
         persistHistory()
     }
 
     fun retryJob(jobId: String) {
         val existing = _uiState.value.jobs.firstOrNull { it.id == jobId } ?: return
+        activeCoroutines.remove(jobId)?.cancel()
+        mediaEngine.cancelJob(jobId)
         val reset = existing.copy(
             status = JobStatus.QUEUED,
             progressPercent = 0f,
@@ -512,10 +517,11 @@ class GrabOxViewModel(
     }
 
     private fun launchJobWorker(job: DownloadJob) {
+        var workerJob: Job? = null
         val coroutine = viewModelScope.launch {
             downloadSemaphore.withPermit {
                 val appContext = getApplication<Application>()
-                val workDir = File(appContext.cacheDir, "grabox_work/${job.id}").apply { mkdirs() }
+                val attemptWorkDir = File(appContext.cacheDir, "grabox_work/${job.id}_${System.nanoTime()}").apply { mkdirs() }
                 try {
                     updateJob(job.id) {
                         it.copy(
@@ -530,9 +536,11 @@ class GrabOxViewModel(
                         throw IllegalStateException("Inisialisasi engine lokal gagal")
                     }
 
+                    var lastServiceUpdateMs = 0L
+                    var lastServiceStage: JobStatus? = null
                     val outputResult = mediaEngine.executeDownload(
                         job = job,
-                        workDir = workDir
+                        workDir = attemptWorkDir
                     ) { pct, stage, detail ->
                         updateJob(job.id) {
                             it.copy(
@@ -541,12 +549,17 @@ class GrabOxViewModel(
                                 statusDetail = detail
                             )
                         }
-                        DownloadForegroundService.startOrUpdate(
-                            context = appContext,
-                            title = job.title,
-                            detail = detail,
-                            progressPercent = if (stage == JobStatus.PROCESSING_FFMPEG) -1 else pct.toInt()
-                        )
+                        val now = System.currentTimeMillis()
+                        if (stage != lastServiceStage || (now - lastServiceUpdateMs) >= 450L) {
+                            lastServiceStage = stage
+                            lastServiceUpdateMs = now
+                            DownloadForegroundService.startOrUpdate(
+                                context = appContext,
+                                title = job.title,
+                                detail = detail,
+                                progressPercent = if (stage == JobStatus.PROCESSING_FFMPEG) -1 else pct.toInt()
+                            )
+                        }
                     }
 
                     val localOutput = outputResult.getOrThrow()
@@ -604,14 +617,28 @@ class GrabOxViewModel(
                         )
                     }
                 } finally {
-                    activeCoroutines.remove(job.id)
-                    cleanupJobWorkDir(job.id)
+                    workerJob?.let { current ->
+                        activeCoroutines.remove(job.id, current)
+                    } ?: activeCoroutines.remove(job.id)
+                    runCatching { attemptWorkDir.deleteRecursively() }
                     syncForegroundService()
                     persistHistory()
                 }
             }
         }
+        workerJob = coroutine
         activeCoroutines[job.id] = coroutine
+    }
+
+    override fun onCleared() {
+        metadataJob?.cancel()
+        mediaEngine.cancelMetadataFetch()
+        activeCoroutines.keys.toList().forEach { id ->
+            mediaEngine.cancelJob(id)
+            activeCoroutines.remove(id)?.cancel()
+        }
+        DownloadForegroundService.stop(getApplication())
+        super.onCleared()
     }
 
     private fun updateJob(jobId: String, transform: (DownloadJob) -> DownloadJob) {
@@ -639,12 +666,6 @@ class GrabOxViewModel(
 
     private fun persistHistory() {
         historyStore.saveHistory(_uiState.value.jobs)
-    }
-
-    private fun cleanupJobWorkDir(jobId: String) {
-        runCatching {
-            File(getApplication<Application>().cacheDir, "grabox_work/$jobId").deleteRecursively()
-        }
     }
 
     private fun cleanupStaleWorkDirs() {

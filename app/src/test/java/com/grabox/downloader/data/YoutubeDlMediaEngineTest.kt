@@ -301,4 +301,38 @@ class YoutubeDlMediaEngineTest {
         assertTrue(normCmd.contains("yuvj420p"))
         assertTrue(normCmd.contains("-update"))
     }
+
+    @Test
+    fun `aborts retry stages cleanly when job is cancelled or interrupted`() {
+        val activeCtx = kotlinx.coroutines.Job()
+        assertFalse(
+            YoutubeDlMediaEngine.shouldAbortStageAfterError(
+                error = java.io.IOException("403 Forbidden"),
+                isJobMarkedCancelled = false,
+                coroutineContext = activeCtx
+            )
+        )
+        assertTrue(
+            YoutubeDlMediaEngine.shouldAbortStageAfterError(
+                error = RuntimeException("Process destroyed"),
+                isJobMarkedCancelled = true,
+                coroutineContext = activeCtx
+            )
+        )
+        assertTrue(
+            YoutubeDlMediaEngine.shouldAbortStageAfterError(
+                error = InterruptedException("interrupted"),
+                isJobMarkedCancelled = false,
+                coroutineContext = activeCtx
+            )
+        )
+        activeCtx.cancel()
+        assertTrue(
+            YoutubeDlMediaEngine.shouldAbortStageAfterError(
+                error = RuntimeException("any"),
+                isJobMarkedCancelled = false,
+                coroutineContext = activeCtx
+            )
+        )
+    }
 }

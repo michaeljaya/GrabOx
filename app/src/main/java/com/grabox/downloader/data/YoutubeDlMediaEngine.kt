@@ -273,6 +273,17 @@ class YoutubeDlMediaEngine(
         VALID_BASELINE_JPEG
     }
 
+    internal data class RawFormatInfo(
+        val formatId: String,
+        val ext: String,
+        val vcodec: String,
+        val acodec: String,
+        val height: Int,
+        val fps: Int,
+        val exactBytes: Long? = null,
+        val approxBytes: Long? = null
+    )
+
     private fun applyCustomMetadataTags(
         inputFile: File,
         title: String,
@@ -316,6 +327,7 @@ class YoutubeDlMediaEngine(
         val albumTag = title.ifBlank { inputFile.nameWithoutExtension }
         val coverStatus = inspectMp3CoverStatus(inputFile)
         var downloadedCover: File? = null
+        var normalizedCover: File? = null
 
         try {
             if (coverStatus == Mp3CoverStatus.VALID_BASELINE_JPEG) {
@@ -324,7 +336,6 @@ class YoutubeDlMediaEngine(
                     ffmpegBin = ffmpegBin.absolutePath,
                     inputAudio = inputFile,
                     externalCover = null,
-                    reencodeCover = false,
                     includeAttachedCover = true,
                     title = title,
                     artist = artist,
@@ -339,33 +350,57 @@ class YoutubeDlMediaEngine(
             }
 
             if (coverStatus == Mp3CoverStatus.NEEDS_NORMALIZATION) {
-                val taggedFile = File(workDir, "tagged_${System.currentTimeMillis()}.mp3")
-                val cmd = buildMp3MetadataCommand(
+                val normTarget = File(workDir, "cover_norm_${System.currentTimeMillis()}.jpg")
+                val normCmd = buildCoverNormalizationCommand(
                     ffmpegBin = ffmpegBin.absolutePath,
-                    inputAudio = inputFile,
-                    externalCover = null,
-                    reencodeCover = true,
-                    includeAttachedCover = true,
-                    title = title,
-                    artist = artist,
-                    album = albumTag,
-                    outputFile = taggedFile
+                    sourceFile = inputFile,
+                    stripAudioStream = true,
+                    outputCoverFile = normTarget
                 )
-                if (runFfmpegCommand(cmd, ldLibPath, taggedFile)) {
-                    inputFile.delete()
-                    return taggedFile
+                if (runFfmpegCommand(normCmd, ldLibPath, normTarget)) {
+                    normalizedCover = normTarget
+                    val taggedFile = File(workDir, "tagged_${System.currentTimeMillis()}.mp3")
+                    val cmd = buildMp3MetadataCommand(
+                        ffmpegBin = ffmpegBin.absolutePath,
+                        inputAudio = inputFile,
+                        externalCover = normTarget,
+                        includeAttachedCover = true,
+                        title = title,
+                        artist = artist,
+                        album = albumTag,
+                        outputFile = taggedFile
+                    )
+                    if (runFfmpegCommand(cmd, ldLibPath, taggedFile)) {
+                        inputFile.delete()
+                        return taggedFile
+                    }
+                    taggedFile.delete()
+                } else {
+                    normTarget.delete()
                 }
-                taggedFile.delete()
             }
 
             downloadedCover = downloadCoverImageToTemp(thumbnailUrl, workDir)
             if (downloadedCover != null) {
+                val normTarget = File(workDir, "cover_ext_${System.currentTimeMillis()}.jpg")
+                val normCmd = buildCoverNormalizationCommand(
+                    ffmpegBin = ffmpegBin.absolutePath,
+                    sourceFile = downloadedCover,
+                    stripAudioStream = false,
+                    outputCoverFile = normTarget
+                )
+                val preparedCover = if (runFfmpegCommand(normCmd, ldLibPath, normTarget)) {
+                    normalizedCover = normTarget
+                    normTarget
+                } else {
+                    normTarget.delete()
+                    downloadedCover
+                }
                 val taggedFile = File(workDir, "tagged_${System.currentTimeMillis()}.mp3")
                 val cmd = buildMp3MetadataCommand(
                     ffmpegBin = ffmpegBin.absolutePath,
                     inputAudio = inputFile,
-                    externalCover = downloadedCover,
-                    reencodeCover = true,
+                    externalCover = preparedCover,
                     includeAttachedCover = true,
                     title = title,
                     artist = artist,
@@ -385,7 +420,6 @@ class YoutubeDlMediaEngine(
                 ffmpegBin = ffmpegBin.absolutePath,
                 inputAudio = inputFile,
                 externalCover = null,
-                reencodeCover = false,
                 includeAttachedCover = coverStatus != Mp3CoverStatus.MISSING,
                 title = title,
                 artist = artist,
@@ -400,77 +434,9 @@ class YoutubeDlMediaEngine(
                 inputFile
             }
         } finally {
+            normalizedCover?.delete()
             downloadedCover?.delete()
         }
-    }
-
-    private fun buildMp3MetadataCommand(
-        ffmpegBin: String,
-        inputAudio: File,
-        externalCover: File?,
-        reencodeCover: Boolean,
-        includeAttachedCover: Boolean,
-        title: String,
-        artist: String,
-        album: String,
-        outputFile: File
-    ): List<String> = buildList {
-        add(ffmpegBin)
-        add("-y")
-        add("-i")
-        add(inputAudio.absolutePath)
-        if (externalCover != null) {
-            add("-i")
-            add(externalCover.absolutePath)
-            add("-map")
-            add("0:a:0")
-            add("-map")
-            add("1:0")
-        } else if (includeAttachedCover) {
-            add("-map")
-            add("0:a:0")
-            add("-map")
-            add("0:v:0?")
-        } else {
-            add("-map")
-            add("0:a:0")
-        }
-        add("-c:a")
-        add("copy")
-        if (includeAttachedCover) {
-            if (reencodeCover) {
-                add("-frames:v")
-                add("1")
-                add("-c:v")
-                add("mjpeg")
-                add("-vf")
-                add("scale=w='if(gt(iw,ih),max(2,trunc(min(720,iw)/2)*2),-2)':h='if(gt(iw,ih),-2,max(2,trunc(min(720,ih)/2)*2))'")
-                add("-pix_fmt")
-                add("yuvj420p")
-                add("-q:v")
-                add("2")
-            } else {
-                add("-c:v")
-                add("copy")
-            }
-            add("-disposition:v:0")
-            add("attached_pic")
-            add("-metadata:s:v:0")
-            add("title=Album cover")
-            add("-metadata:s:v:0")
-            add("comment=Cover (front)")
-        }
-        add("-id3v2_version")
-        add("3")
-        add("-write_id3v1")
-        add("1")
-        add("-metadata")
-        add("title=$title")
-        add("-metadata")
-        add("artist=$artist")
-        add("-metadata")
-        add("album=$album")
-        add(outputFile.absolutePath)
     }
 
     private fun runFfmpegCommand(
@@ -631,6 +597,8 @@ class YoutubeDlMediaEngine(
                     addOption("-x")
                     addOption("--audio-format", "mp3")
                     addOption("--audio-quality", "${kbps}K")
+                    // Enforce MPEG-1 Layer III sample rate (44.1 kHz) so low-sample-rate clips never clamp at 160 kbps
+                    addOption("--postprocessor-args", "ExtractAudio+ffmpeg:-ar 44100")
                     addOption("--embed-metadata")
                     if (embedThumbnail) {
                         addOption("--embed-thumbnail")
@@ -866,101 +834,27 @@ class YoutubeDlMediaEngine(
         platform: PlatformSource
     ): List<VideoQualityOption> {
         if (formats == null) return emptyList()
-
-        data class HeightAggregate(
-            val height: Int,
-            var maxFps: Int = 0,
-            var hasNativeH264: Boolean = false,
-            var bestExactVideoBytes: Long? = null,
-            var bestApproxVideoBytes: Long? = null,
-            var bestAudioBytes: Long? = null
-        )
-
-        val byHeight = mutableMapOf<Int, HeightAggregate>()
-        var bestAudioFallbackBytes: Long? = null
-
-        for (i in 0 until formats.length()) {
-            val f = formats.optJSONObject(i) ?: continue
-            if (f.optBoolean("has_drm", false)) continue
-            val vcodec = f.optString("vcodec", "none")
-            val acodec = f.optString("acodec", "none")
-            val ext = f.optString("ext", "")
-            val formatId = f.optString("format_id", "")
-            val exactSize = f.optLong("filesize", 0L).takeIf { it > 0L }
-            val approxSize = f.optLong("filesize_approx", 0L).takeIf { it > 0L }
-            val size = exactSize ?: approxSize
-
-            if (vcodec == "none" && acodec != "none") {
-                if (size != null && (bestAudioFallbackBytes == null || size > bestAudioFallbackBytes!!)) {
-                    bestAudioFallbackBytes = size
-                }
-                continue
-            }
-
-            if (vcodec == "none") continue
-            val height = f.optInt("height", 0)
-            if (height <= 0) continue
-
-            // Skip TikTok watermarked 'download' variant from size estimation when clean play stream exists
-            if (platform == PlatformSource.TIKTOK && formatId.contains("download", ignoreCase = true) && byHeight.containsKey(height)) {
-                continue
-            }
-
-            val agg = byHeight.getOrPut(height) { HeightAggregate(height) }
-            val fps = f.optInt("fps", 0)
-            if (fps > agg.maxFps) agg.maxFps = fps
-            if (vcodec.startsWith("avc1", ignoreCase = true) ||
-                vcodec.startsWith("h264", ignoreCase = true) ||
-                (ext == "mp4" && vcodec != "none" && !vcodec.startsWith("vp", true) && !vcodec.startsWith("av01", true) && !vcodec.startsWith("hev", true) && !vcodec.startsWith("bytevc1", true))
-            ) {
-                agg.hasNativeH264 = true
-            }
-            if (exactSize != null && (agg.bestExactVideoBytes == null || exactSize > agg.bestExactVideoBytes!!)) {
-                agg.bestExactVideoBytes = exactSize
-            } else if (approxSize != null && (agg.bestApproxVideoBytes == null || approxSize > agg.bestApproxVideoBytes!!)) {
-                agg.bestApproxVideoBytes = approxSize
-            }
-            if (acodec != "none" && size != null) {
-                agg.bestAudioBytes = 0L
+        val parsed = buildList {
+            for (i in 0 until formats.length()) {
+                val f = formats.optJSONObject(i) ?: continue
+                if (f.optBoolean("has_drm", false)) continue
+                val exactSize = f.optLong("filesize", 0L).takeIf { it > 0L }
+                val approxSize = f.optLong("filesize_approx", 0L).takeIf { it > 0L }
+                add(
+                    RawFormatInfo(
+                        formatId = f.optString("format_id", ""),
+                        ext = f.optString("ext", ""),
+                        vcodec = f.optString("vcodec", "none"),
+                        acodec = f.optString("acodec", "none"),
+                        height = f.optInt("height", 0),
+                        fps = f.optInt("fps", 0),
+                        exactBytes = exactSize,
+                        approxBytes = approxSize
+                    )
+                )
             }
         }
-
-        val sortedHeights = byHeight.values.sortedByDescending { it.height }
-        return sortedHeights.map { agg ->
-            val fpsNote = if (agg.maxFps >= 50) "${agg.height}p${agg.maxFps}" else "${agg.height}p"
-            val codecTag = if (agg.hasNativeH264) "H.264" else "VP9/HEVC"
-            val label = if (platform == PlatformSource.YOUTUBE) "$fpsNote ($codecTag)" else "${agg.height}p"
-
-            val selector = when (platform) {
-                PlatformSource.TIKTOK -> {
-                    "bestvideo[height=${agg.height}][vcodec^=avc1][format_id!*='download']+bestaudio/" +
-                        "best[height=${agg.height}][vcodec^=avc1][format_id!*='download']/" +
-                        "best[height<=${agg.height}][format_id!*='download'][ext=mp4]/" +
-                        "bestvideo[height<=${agg.height}]+bestaudio/best[height<=${agg.height}]"
-                }
-                else -> {
-                    if (agg.hasNativeH264) {
-                        "bestvideo[height=${agg.height}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height=${agg.height}]+bestaudio/best[height<=${agg.height}][ext=mp4]/best[height<=${agg.height}]"
-                    } else {
-                        "bestvideo[height=${agg.height}]+bestaudio/best[height<=${agg.height}]"
-                    }
-                }
-            }
-
-            val resolvedVideoBytes = agg.bestExactVideoBytes ?: agg.bestApproxVideoBytes
-            val totalEstimated = resolvedVideoBytes?.let { v ->
-                v + (agg.bestAudioBytes ?: bestAudioFallbackBytes ?: 0L)
-            }
-
-            VideoQualityOption(
-                height = agg.height,
-                label = label,
-                formatSelector = selector,
-                estimatedBytes = totalEstimated,
-                hasNativeH264 = agg.hasNativeH264,
-                fps = agg.maxFps.takeIf { it > 0 }
-            )
-        }
+        return buildVideoQualitiesFromFormats(parsed, platform)
     }
 
     private fun hasAnyAudioFormat(formats: JSONArray?): Boolean {
@@ -1009,6 +903,212 @@ class YoutubeDlMediaEngine(
         const val MAX_COVER_BYTES = 307_200
         const val MAX_COVER_DOWNLOAD_BYTES = 5L * 1024L * 1024L
         const val MAX_ID3_INSPECT_BYTES = 5 * 1024 * 1024
+
+        private class CodecSizeTrack {
+            var bestExact: Long? = null
+            var bestApprox: Long? = null
+
+            fun record(exact: Long?, approx: Long?) {
+                if (exact != null && (bestExact == null || exact > bestExact!!)) {
+                    bestExact = exact
+                }
+                if (approx != null && (bestApprox == null || approx > bestApprox!!)) {
+                    bestApprox = approx
+                }
+            }
+
+            fun resolve(): Long? = bestExact ?: bestApprox
+        }
+
+        internal fun buildVideoQualitiesFromFormats(
+            formats: List<RawFormatInfo>,
+            platform: PlatformSource
+        ): List<VideoQualityOption> {
+            class HeightAggregate(val height: Int) {
+                var maxFps: Int = 0
+                var hasNativeH264: Boolean = false
+                val h264VideoOnly = CodecSizeTrack()
+                val h264Muxed = CodecSizeTrack()
+                val altVideoOnly = CodecSizeTrack()
+                val altMuxed = CodecSizeTrack()
+            }
+
+            val byHeight = mutableMapOf<Int, HeightAggregate>()
+            val m4aAudioTrack = CodecSizeTrack()
+            val anyAudioTrack = CodecSizeTrack()
+
+            for (f in formats) {
+                val isAudioOnly = f.vcodec == "none" && f.acodec != "none"
+                if (isAudioOnly) {
+                    if (f.ext.equals("m4a", ignoreCase = true) || f.acodec.startsWith("mp4a", ignoreCase = true)) {
+                        m4aAudioTrack.record(f.exactBytes, f.approxBytes)
+                    }
+                    anyAudioTrack.record(f.exactBytes, f.approxBytes)
+                    continue
+                }
+
+                if (f.vcodec == "none" || f.height <= 0) continue
+
+                if (platform == PlatformSource.TIKTOK &&
+                    f.formatId.contains("download", ignoreCase = true) &&
+                    byHeight.containsKey(f.height)
+                ) {
+                    continue
+                }
+
+                val agg = byHeight.getOrPut(f.height) { HeightAggregate(f.height) }
+                if (f.fps > agg.maxFps) agg.maxFps = f.fps
+
+                val isH264 = f.vcodec.startsWith("avc1", ignoreCase = true) ||
+                    f.vcodec.startsWith("h264", ignoreCase = true) ||
+                    (f.ext.equals("mp4", ignoreCase = true) &&
+                        f.vcodec != "none" &&
+                        !f.vcodec.startsWith("vp", ignoreCase = true) &&
+                        !f.vcodec.startsWith("av01", ignoreCase = true) &&
+                        !f.vcodec.startsWith("hev", ignoreCase = true) &&
+                        !f.vcodec.startsWith("bytevc1", ignoreCase = true))
+
+                if (isH264) {
+                    agg.hasNativeH264 = true
+                }
+
+                val isMuxed = f.acodec != "none"
+                when {
+                    isH264 && !isMuxed -> agg.h264VideoOnly.record(f.exactBytes, f.approxBytes)
+                    isH264 && isMuxed -> agg.h264Muxed.record(f.exactBytes, f.approxBytes)
+                    !isMuxed -> agg.altVideoOnly.record(f.exactBytes, f.approxBytes)
+                    else -> agg.altMuxed.record(f.exactBytes, f.approxBytes)
+                }
+            }
+
+            val m4aAudioBytes = m4aAudioTrack.resolve()
+            val anyAudioBytes = anyAudioTrack.resolve()
+
+            return byHeight.values.sortedByDescending { it.height }.map { agg ->
+                val fpsNote = if (agg.maxFps >= 50) "${agg.height}p${agg.maxFps}" else "${agg.height}p"
+                val codecTag = if (agg.hasNativeH264) "H.264" else "VP9/HEVC"
+                val label = if (platform == PlatformSource.YOUTUBE) "$fpsNote ($codecTag)" else "${agg.height}p"
+
+                val selector = when (platform) {
+                    PlatformSource.TIKTOK -> {
+                        "bestvideo[height=${agg.height}][vcodec^=avc1][format_id!*='download']+bestaudio/" +
+                            "best[height=${agg.height}][vcodec^=avc1][format_id!*='download']/" +
+                            "best[height<=${agg.height}][format_id!*='download'][ext=mp4]/" +
+                            "bestvideo[height<=${agg.height}]+bestaudio/best[height<=${agg.height}]"
+                    }
+                    else -> {
+                        if (agg.hasNativeH264) {
+                            "bestvideo[height=${agg.height}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height=${agg.height}]+bestaudio/best[height<=${agg.height}][ext=mp4]/best[height<=${agg.height}]"
+                        } else {
+                            "bestvideo[height=${agg.height}]+bestaudio/best[height<=${agg.height}]"
+                        }
+                    }
+                }
+
+                val totalEstimated = if (agg.hasNativeH264) {
+                    agg.h264VideoOnly.resolve()?.let { it + (m4aAudioBytes ?: anyAudioBytes ?: 0L) }
+                        ?: agg.h264Muxed.resolve()
+                        ?: agg.altVideoOnly.resolve()?.let { it + (anyAudioBytes ?: 0L) }
+                        ?: agg.altMuxed.resolve()
+                } else {
+                    agg.altVideoOnly.resolve()?.let { it + (anyAudioBytes ?: 0L) }
+                        ?: agg.altMuxed.resolve()
+                }
+
+                VideoQualityOption(
+                    height = agg.height,
+                    label = label,
+                    formatSelector = selector,
+                    estimatedBytes = totalEstimated,
+                    hasNativeH264 = agg.hasNativeH264,
+                    fps = agg.maxFps.takeIf { it > 0 }
+                )
+            }
+        }
+
+        internal fun buildCoverNormalizationCommand(
+            ffmpegBin: String,
+            sourceFile: File,
+            stripAudioStream: Boolean,
+            outputCoverFile: File
+        ): List<String> = buildList {
+            add(ffmpegBin)
+            add("-y")
+            add("-i")
+            add(sourceFile.absolutePath)
+            if (stripAudioStream) {
+                add("-an")
+            }
+            add("-frames:v")
+            add("1")
+            add("-c:v")
+            add("mjpeg")
+            add("-vf")
+            add("scale=w='if(gt(iw,ih),max(2,trunc(min(720,iw)/2)*2),-2)':h='if(gt(iw,ih),-2,max(2,trunc(min(720,ih)/2)*2))'")
+            add("-pix_fmt")
+            add("yuvj420p")
+            add("-q:v")
+            add("2")
+            add("-update")
+            add("1")
+            add(outputCoverFile.absolutePath)
+        }
+
+        // Muxes MP3 using pure stream copy; never combine -frames:v 1 with -c:a copy because FFmpeg 7.x stops muxing audio early.
+        internal fun buildMp3MetadataCommand(
+            ffmpegBin: String,
+            inputAudio: File,
+            externalCover: File?,
+            includeAttachedCover: Boolean,
+            title: String,
+            artist: String,
+            album: String,
+            outputFile: File
+        ): List<String> = buildList {
+            add(ffmpegBin)
+            add("-y")
+            add("-i")
+            add(inputAudio.absolutePath)
+            if (externalCover != null) {
+                add("-i")
+                add(externalCover.absolutePath)
+                add("-map")
+                add("0:a:0")
+                add("-map")
+                add("1:0")
+            } else if (includeAttachedCover) {
+                add("-map")
+                add("0:a:0")
+                add("-map")
+                add("0:v:0?")
+            } else {
+                add("-map")
+                add("0:a:0")
+            }
+            add("-c:a")
+            add("copy")
+            if (includeAttachedCover) {
+                add("-c:v")
+                add("copy")
+                add("-disposition:v:0")
+                add("attached_pic")
+                add("-metadata:s:v:0")
+                add("title=Album cover")
+                add("-metadata:s:v:0")
+                add("comment=Cover (front)")
+            }
+            add("-id3v2_version")
+            add("3")
+            add("-write_id3v1")
+            add("1")
+            add("-metadata")
+            add("title=$title")
+            add("-metadata")
+            add("artist=$artist")
+            add("-metadata")
+            add("album=$album")
+            add(outputFile.absolutePath)
+        }
 
         internal fun sniffImageExtensionFromBytes(header: ByteArray, length: Int = header.size): String? {
             if (length >= 3 &&

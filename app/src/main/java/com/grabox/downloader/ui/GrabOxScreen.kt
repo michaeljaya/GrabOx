@@ -29,6 +29,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -1234,16 +1235,32 @@ private fun ReadyPreviewCard(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        val audioContext = LocalContext.current
                         AnimatedContent(
-                            targetState = state.selectedAudioBitrate,
+                            targetState = state.selectedAudioBitrate to displayDuration,
                             transitionSpec = {
                                 fadeIn(tween(220)) togetherWith fadeOut(tween(150))
                             },
                             label = "usageNoteAnim"
-                        ) { bitrate ->
+                        ) { (bitrate, durSeconds) ->
+                            val usageText = if (durSeconds > 0) {
+                                val estimatedAudioBytes = durSeconds.toLong() * bitrate.kbps.toLong() * 125L
+                                val formattedEstimate = Formatter.formatShortFileSize(audioContext, estimatedAudioBytes)
+                                val rateHint = bitrate.usageNote
+                                    .substringAfter("(", "")
+                                    .removeSuffix(")")
+                                    .takeIf { it.isNotBlank() }
+                                if (rateHint != null) {
+                                    "Perkiraan ~$formattedEstimate ($rateHint)"
+                                } else {
+                                    "Perkiraan ~$formattedEstimate"
+                                }
+                            } else {
+                                bitrate.usageNote
+                            }
                             Text(
-                                text = bitrate.usageNote,
-                                style = MaterialTheme.typography.bodySmall,
+                                text = usageText,
+                                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                                 color = colors.textSecondary
                             )
                         }
@@ -1274,7 +1291,7 @@ private fun ReadyPreviewCard(
                                 }
                                 val codecTag = if (option.hasNativeH264) "H.264" else "VP9/HEVC"
                                 val sizePart = option.estimatedBytes?.let {
-                                    " · ${Formatter.formatShortFileSize(context, it)}"
+                                    " · ~${Formatter.formatShortFileSize(context, it)}"
                                 }.orEmpty()
                                 val titleColor by animateColorAsState(
                                     targetValue = if (isSelected) colors.onAccent else colors.textPrimary,
@@ -1696,6 +1713,11 @@ private fun SlidingFormatToggle(
             .height(52.dp)
             .clip(CircleShape)
             .background(colors.surfaceMuted)
+            .border(
+                width = 1.dp,
+                color = colors.accentPrimary.copy(alpha = 0.75f),
+                shape = CircleShape
+            )
             .padding(4.dp)
     ) {
         val segmentWidth = maxWidth / 2

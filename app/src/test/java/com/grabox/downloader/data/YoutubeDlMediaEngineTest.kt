@@ -241,4 +241,64 @@ class YoutubeDlMediaEngineTest {
             YoutubeDlMediaEngine.sniffImageExtensionFromBytes("<html>403</html>".toByteArray(Charsets.US_ASCII))
         )
     }
+
+    @Test
+    fun `matches estimated MP4 bytes strictly to chosen codec and avoids progressive zeroing`() {
+        val formats = listOf(
+            // Progressive 360p (avc1 + mp4a) must not clobber DASH 360p video-only audio addition
+            YoutubeDlMediaEngine.RawFormatInfo("18", "mp4", "avc1.42001E", "mp4a.40.2", 360, 25, exactBytes = null, approxBytes = 11_832_459L),
+            YoutubeDlMediaEngine.RawFormatInfo("134", "mp4", "avc1.4D401E", "none", 360, 25, exactBytes = 8_390_921L, approxBytes = null),
+            // Smaller VP9 at 360p and larger VP9 at 1080p compared against H.264
+            YoutubeDlMediaEngine.RawFormatInfo("243", "webm", "vp9", "none", 360, 25, exactBytes = 6_014_765L, approxBytes = null),
+            YoutubeDlMediaEngine.RawFormatInfo("137", "mp4", "avc1.640028", "none", 1080, 25, exactBytes = 26_000_000L, approxBytes = null),
+            YoutubeDlMediaEngine.RawFormatInfo("248", "webm", "vp9", "none", 1080, 60, exactBytes = 55_000_000L, approxBytes = null),
+            // Separate audio streams: m4a vs larger opus
+            YoutubeDlMediaEngine.RawFormatInfo("140", "m4a", "none", "mp4a.40.2", 0, 0, exactBytes = 3_449_447L, approxBytes = null),
+            YoutubeDlMediaEngine.RawFormatInfo("251", "webm", "none", "opus", 0, 0, exactBytes = 4_900_000L, approxBytes = null)
+        )
+
+        val qualities = YoutubeDlMediaEngine.buildVideoQualitiesFromFormats(formats, PlatformSource.YOUTUBE)
+        val q1080 = qualities.first { it.height == 1080 }
+        val q360 = qualities.first { it.height == 360 }
+
+        // 1080p selects H.264 + M4A, NOT the larger 55 MB VP9 or 4.9 MB Opus
+        assertEquals(26_000_000L + 3_449_447L, q1080.estimatedBytes)
+        // 360p with DASH H.264 still includes M4A audio bytes even though progressive format 18 is present
+        assertEquals(8_390_921L + 3_449_447L, q360.estimatedBytes)
+    }
+
+    @Test
+    fun `mp3 metadata mux command omits -frames v 1 while cover normalization isolates it`() {
+        val dummyBin = "/bin/ffmpeg"
+        val dummyAudio = java.io.File("/tmp/in.mp3")
+        val dummyCover = java.io.File("/tmp/cover.jpg")
+        val dummyOut = java.io.File("/tmp/out.mp3")
+
+        val muxCmd = YoutubeDlMediaEngine.buildMp3MetadataCommand(
+            ffmpegBin = dummyBin,
+            inputAudio = dummyAudio,
+            externalCover = dummyCover,
+            includeAttachedCover = true,
+            title = "Title",
+            artist = "Artist",
+            album = "Title",
+            outputFile = dummyOut
+        )
+        assertTrue(muxCmd.contains("-c:a"))
+        assertTrue(muxCmd.contains("copy"))
+        assertFalse(muxCmd.contains("-frames:v"))
+        assertFalse(muxCmd.contains("-vf"))
+
+        val normCmd = YoutubeDlMediaEngine.buildCoverNormalizationCommand(
+            ffmpegBin = dummyBin,
+            sourceFile = dummyAudio,
+            stripAudioStream = true,
+            outputCoverFile = dummyCover
+        )
+        assertTrue(normCmd.contains("-an"))
+        assertTrue(normCmd.contains("-frames:v"))
+        assertTrue(normCmd.contains("mjpeg"))
+        assertTrue(normCmd.contains("yuvj420p"))
+        assertTrue(normCmd.contains("-update"))
+    }
 }

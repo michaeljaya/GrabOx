@@ -4,6 +4,9 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExperimentalAnimationApi
@@ -16,10 +19,12 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
@@ -27,6 +32,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -83,6 +89,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -92,9 +99,11 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -139,17 +148,21 @@ import com.grabox.downloader.R
 import com.grabox.downloader.domain.AudioBitrate
 import com.grabox.downloader.domain.DownloadJob
 import com.grabox.downloader.domain.FilenameSanitizer
+import com.grabox.downloader.domain.GrabOxErrorCode
 import com.grabox.downloader.domain.JobStatus
 import com.grabox.downloader.domain.MediaPreview
 import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.PlatformSource
+import com.grabox.downloader.domain.PreviewSectionTab
 import com.grabox.downloader.domain.VideoQualityOption
 import com.grabox.downloader.ui.theme.LocalGrabOxColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.exp
 
 private val LocalImeBottomPx = compositionLocalOf { 0 }
 private val LocalViewportHeightPx = compositionLocalOf { 0 }
@@ -164,7 +177,16 @@ fun GrabOxScreen(
     onClearUrl: () -> Unit,
     onAnalyzeUrl: () -> Unit,
     onCancelMetadata: () -> Unit,
-    onSelectFormat: (OutputFormat) -> Unit,
+    onSelectPreviewTab: (PreviewSectionTab) -> Unit,
+    onSelectEditTargetFormat: (OutputFormat) -> Unit,
+    onDiscoveredPreviewDuration: (Long) -> Unit,
+    onUpdateTrimRange: (Long, Long) -> Unit,
+    onUpdateFadeIn: (Int) -> Unit,
+    onUpdateFadeOut: (Int) -> Unit,
+    onUpdateVolumePercent: (Int) -> Unit,
+    onResetEditConfig: () -> Unit,
+    onCompleteEdit: () -> Unit,
+    onSelectCustomThumbnail: (String?) -> Unit,
     onSelectBitrate: (AudioBitrate) -> Unit,
     onSelectVideoQuality: (VideoQualityOption) -> Unit,
     onSelectCarouselClip: (Int) -> Unit,
@@ -178,6 +200,7 @@ fun GrabOxScreen(
     onCancelJob: (String) -> Unit,
     onRetryJob: (String) -> Unit,
     onRemoveJob: (String) -> Unit,
+    onClearHistory: () -> Unit,
     onOpenMedia: (DownloadJob) -> Unit,
     onToggleTheme: () -> Unit,
     onUpdateEngine: () -> Unit,
@@ -237,6 +260,7 @@ fun GrabOxScreen(
                 var downloadsCardTopPx by remember { mutableIntStateOf(0) }
                 var previewScrollToken by remember { mutableIntStateOf(0) }
                 var lastHandledPreviewScrollToken by remember { mutableIntStateOf(0) }
+                var previewPlayerScrollToken by remember { mutableIntStateOf(0) }
                 var downloadScrollToken by remember { mutableIntStateOf(0) }
                 var lastHandledDownloadScrollToken by remember { mutableIntStateOf(0) }
                 var previousPreviewState by remember { mutableStateOf(state.previewState) }
@@ -248,8 +272,9 @@ fun GrabOxScreen(
                         (state.previewState is PreviewPanelState.Ready || state.previewState is PreviewPanelState.Error)
                     previousPreviewState = state.previewState
 
-                    if (!isWideLayout && (movedFromLoading || explicitRequest)) {
+                    if (movedFromLoading || explicitRequest) {
                         lastHandledPreviewScrollToken = previewScrollToken
+                        delay(45L)
                         waitForScrollLayoutSettle(scrollState)
                         val targetY = (previewCardTopPx - scrollTopMarginPx).coerceIn(0, scrollState.maxValue)
                         scrollState.animateScrollTo(
@@ -257,6 +282,16 @@ fun GrabOxScreen(
                             animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing)
                         )
                     }
+                }
+
+                LaunchedEffect(previewPlayerScrollToken) {
+                    if (previewPlayerScrollToken <= 0) return@LaunchedEffect
+                    withFrameNanos { }
+                    val targetY = (previewCardTopPx - scrollTopMarginPx).coerceIn(0, scrollState.maxValue)
+                    scrollState.animateScrollTo(
+                        value = targetY,
+                        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing)
+                    )
                 }
 
                 LaunchedEffect(state.jobs.firstOrNull()?.id, downloadScrollToken, isWideLayout) {
@@ -296,27 +331,52 @@ fun GrabOxScreen(
                                     isFetching = state.previewState is PreviewPanelState.Loading,
                                     onUrlChange = onUrlChange,
                                     onClearUrl = onClearUrl,
-                                    onAnalyzeUrl = onAnalyzeUrl
+                                    onAnalyzeUrl = {
+                                        previewScrollToken++
+                                        onAnalyzeUrl()
+                                    }
                                 )
-                                PreviewStateContainer(
-                                    previewState = state.previewState,
-                                    customFileName = customFileName,
-                                    customCreator = customCreator,
-                                    onCancelMetadata = onCancelMetadata,
-                                    onRetryMetadata = onAnalyzeUrl,
-                                    onClearUrl = onClearUrl,
-                                    onSelectFormat = onSelectFormat,
-                                    onSelectBitrate = onSelectBitrate,
-                                    onSelectVideoQuality = onSelectVideoQuality,
-                                    onSelectCarouselClip = onSelectCarouselClip,
-                                    onCustomFileNameChange = onCustomFileNameChange,
-                                    onClearCustomFileName = onClearCustomFileName,
-                                    onResetCustomFileName = onResetCustomFileName,
-                                    onCustomCreatorChange = onCustomCreatorChange,
-                                    onClearCustomCreator = onClearCustomCreator,
-                                    onResetCustomCreator = onResetCustomCreator,
-                                    onStartDownload = onStartDownload
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .onGloballyPositioned { coords ->
+                                            previewCardTopPx = coords.positionInParent().y.toInt()
+                                        }
+                                ) {
+                                    PreviewStateContainer(
+                                        previewState = state.previewState,
+                                        customFileName = customFileName,
+                                        customCreator = customCreator,
+                                        onCancelMetadata = onCancelMetadata,
+                                        onRetryMetadata = {
+                                            previewScrollToken++
+                                            onAnalyzeUrl()
+                                        },
+                                        onClearUrl = onClearUrl,
+                                        onSelectPreviewTab = onSelectPreviewTab,
+                                        onSelectEditTargetFormat = onSelectEditTargetFormat,
+                                        onDiscoveredPreviewDuration = onDiscoveredPreviewDuration,
+                                        onUpdateTrimRange = onUpdateTrimRange,
+                                        onUpdateFadeIn = onUpdateFadeIn,
+                                        onUpdateFadeOut = onUpdateFadeOut,
+                                        onUpdateVolumePercent = onUpdateVolumePercent,
+                                        onResetEditConfig = onResetEditConfig,
+                                        onCompleteEdit = onCompleteEdit,
+                                        onRequestScrollToPreviewPlayer = { previewPlayerScrollToken++ },
+                                        onRequestScrollToReadyDownload = { previewScrollToken++ },
+                                        onSelectCustomThumbnail = onSelectCustomThumbnail,
+                                        onSelectBitrate = onSelectBitrate,
+                                        onSelectVideoQuality = onSelectVideoQuality,
+                                        onSelectCarouselClip = onSelectCarouselClip,
+                                        onCustomFileNameChange = onCustomFileNameChange,
+                                        onClearCustomFileName = onClearCustomFileName,
+                                        onResetCustomFileName = onResetCustomFileName,
+                                        onCustomCreatorChange = onCustomCreatorChange,
+                                        onClearCustomCreator = onClearCustomCreator,
+                                        onResetCustomCreator = onResetCustomCreator,
+                                        onStartDownload = onStartDownload
+                                    )
+                                }
                             }
                             Column(
                                 modifier = Modifier.weight(0.92f),
@@ -327,6 +387,7 @@ fun GrabOxScreen(
                                     onCancelJob = onCancelJob,
                                     onRetryJob = onRetryJob,
                                     onRemoveJob = onRemoveJob,
+                                    onClearHistory = onClearHistory,
                                     onOpenMedia = onOpenMedia,
                                     onInspectJob = { selectedJobDetail = it }
                                 )
@@ -360,7 +421,18 @@ fun GrabOxScreen(
                                     onAnalyzeUrl()
                                 },
                                 onClearUrl = onClearUrl,
-                                onSelectFormat = onSelectFormat,
+                                onSelectPreviewTab = onSelectPreviewTab,
+                                onSelectEditTargetFormat = onSelectEditTargetFormat,
+                                onDiscoveredPreviewDuration = onDiscoveredPreviewDuration,
+                                onUpdateTrimRange = onUpdateTrimRange,
+                                onUpdateFadeIn = onUpdateFadeIn,
+                                onUpdateFadeOut = onUpdateFadeOut,
+                                onUpdateVolumePercent = onUpdateVolumePercent,
+                                onResetEditConfig = onResetEditConfig,
+                                onCompleteEdit = onCompleteEdit,
+                                onRequestScrollToPreviewPlayer = { previewPlayerScrollToken++ },
+                                onRequestScrollToReadyDownload = { previewScrollToken++ },
+                                onSelectCustomThumbnail = onSelectCustomThumbnail,
                                 onSelectBitrate = onSelectBitrate,
                                 onSelectVideoQuality = onSelectVideoQuality,
                                 onSelectCarouselClip = onSelectCarouselClip,
@@ -388,6 +460,7 @@ fun GrabOxScreen(
                                 onCancelJob = onCancelJob,
                                 onRetryJob = onRetryJob,
                                 onRemoveJob = onRemoveJob,
+                                onClearHistory = onClearHistory,
                                 onOpenMedia = onOpenMedia,
                                 onInspectJob = { selectedJobDetail = it }
                             )
@@ -492,7 +565,7 @@ fun GrabOxScreen(
                     }
                 }
                 Text(
-                    text = "Unduh MP3 dan MP4 dari YouTube, Instagram, dan TikTok langsung di perangkat.",
+                    text = "Unduh MP3 dan MP4 dari YouTube, Instagram, TikTok, X, Facebook, Pinterest, Dailymotion, dan Twitch langsung di perangkat.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.textSecondary
                 )
@@ -536,12 +609,22 @@ private fun GrabOxTopBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(
-            text = "GrabOx",
-            style = MaterialTheme.typography.headlineSmall,
-            color = colors.textPrimary,
-            modifier = Modifier.semantics { heading() }
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.ic_box_logo),
+                contentDescription = null,
+                modifier = Modifier.size(28.dp)
+            )
+            Text(
+                text = "GrabOx",
+                style = MaterialTheme.typography.headlineSmall,
+                color = colors.textPrimary,
+                modifier = Modifier.semantics { heading() }
+            )
+        }
 
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -549,11 +632,14 @@ private fun GrabOxTopBar(
         ) {
             Surface(
                 color = colors.surface,
-                shape = CircleShape
+                shape = CircleShape,
+                modifier = Modifier.clip(CircleShape)
             ) {
                 IconButton(
                     onClick = onOpenInfo,
-                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Info,
@@ -565,11 +651,14 @@ private fun GrabOxTopBar(
 
             Surface(
                 color = colors.surface,
-                shape = CircleShape
+                shape = CircleShape,
+                modifier = Modifier.clip(CircleShape)
             ) {
                 IconButton(
                     onClick = onToggleTheme,
-                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
                 ) {
                     AnimatedContent(
                         targetState = isDarkTheme,
@@ -767,7 +856,7 @@ private fun UrlInputCard(
                             ) {
                                 if (urlInput.isEmpty()) {
                                     Text(
-                                        text = "Tempel tautan YouTube, Instagram, atau TikTok",
+                                        text = "Tempel tautan video atau musik",
                                         style = inputTextStyle,
                                         color = colors.textSecondary,
                                         modifier = Modifier.padding(start = 3.dp)
@@ -781,7 +870,9 @@ private fun UrlInputCard(
                     if (urlInput.isNotEmpty()) {
                         IconButton(
                             onClick = onClearUrl,
-                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
@@ -803,7 +894,7 @@ private fun UrlInputCard(
                     label = "Tempel",
                     iconRes = R.drawable.ic_paste,
                     onClick = {
-                        val text = clipboard.getText()?.text?.trim().orEmpty()
+                        val text = runCatching { clipboard.getText()?.text?.trim().orEmpty() }.getOrDefault("")
                         if (text.isNotEmpty()) {
                             onUrlChange(text)
                             focusManager.clearFocus()
@@ -835,7 +926,18 @@ private fun PreviewStateContainer(
     onCancelMetadata: () -> Unit,
     onRetryMetadata: () -> Unit,
     onClearUrl: () -> Unit,
-    onSelectFormat: (OutputFormat) -> Unit,
+    onSelectPreviewTab: (PreviewSectionTab) -> Unit,
+    onSelectEditTargetFormat: (OutputFormat) -> Unit,
+    onDiscoveredPreviewDuration: (Long) -> Unit,
+    onUpdateTrimRange: (Long, Long) -> Unit,
+    onUpdateFadeIn: (Int) -> Unit,
+    onUpdateFadeOut: (Int) -> Unit,
+    onUpdateVolumePercent: (Int) -> Unit,
+    onResetEditConfig: () -> Unit,
+    onCompleteEdit: () -> Unit,
+    onRequestScrollToPreviewPlayer: () -> Unit,
+    onRequestScrollToReadyDownload: () -> Unit,
+    onSelectCustomThumbnail: (String?) -> Unit,
     onSelectBitrate: (AudioBitrate) -> Unit,
     onSelectVideoQuality: (VideoQualityOption) -> Unit,
     onSelectCarouselClip: (Int) -> Unit,
@@ -873,9 +975,11 @@ private fun PreviewStateContainer(
             is PreviewPanelState.Loading -> LoadingPreviewCard(
                 canonicalUrl = target.canonicalUrl,
                 platform = target.platform,
+                startedAtMillis = target.startedAtMillis,
                 onCancel = onCancelMetadata
             )
             is PreviewPanelState.Error -> ErrorPreviewCard(
+                code = target.code,
                 message = target.message,
                 onRetry = onRetryMetadata,
                 onClear = onClearUrl
@@ -884,7 +988,18 @@ private fun PreviewStateContainer(
                 state = target,
                 customFileName = customFileName,
                 customCreator = customCreator,
-                onSelectFormat = onSelectFormat,
+                onSelectPreviewTab = onSelectPreviewTab,
+                onSelectEditTargetFormat = onSelectEditTargetFormat,
+                onDiscoveredPreviewDuration = onDiscoveredPreviewDuration,
+                onUpdateTrimRange = onUpdateTrimRange,
+                onUpdateFadeIn = onUpdateFadeIn,
+                onUpdateFadeOut = onUpdateFadeOut,
+                onUpdateVolumePercent = onUpdateVolumePercent,
+                onResetEditConfig = onResetEditConfig,
+                onCompleteEdit = onCompleteEdit,
+                onRequestScrollToPreviewPlayer = onRequestScrollToPreviewPlayer,
+                onRequestScrollToReadyDownload = onRequestScrollToReadyDownload,
+                onSelectCustomThumbnail = onSelectCustomThumbnail,
                 onSelectBitrate = onSelectBitrate,
                 onSelectVideoQuality = onSelectVideoQuality,
                 onSelectCarouselClip = onSelectCarouselClip,
@@ -904,7 +1019,7 @@ private fun PreviewStateContainer(
 private fun SupportedPlatformsStrip() {
     val colors = LocalGrabOxColors.current
     Text(
-        text = "Mendukung YouTube, Instagram, dan TikTok",
+        text = "Mendukung YouTube, Instagram, TikTok, X, Facebook, Pinterest, Dailymotion, dan Twitch",
         style = MaterialTheme.typography.bodySmall,
         color = colors.textSecondary,
         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -915,29 +1030,53 @@ private fun SupportedPlatformsStrip() {
 private fun LoadingPreviewCard(
     canonicalUrl: String,
     platform: PlatformSource?,
+    startedAtMillis: Long,
     onCancel: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
-    var elapsedSeconds by remember(canonicalUrl) { mutableIntStateOf(0) }
+    var elapsedMillis by remember(canonicalUrl, startedAtMillis) {
+        mutableIntStateOf(((System.currentTimeMillis() - startedAtMillis).coerceAtLeast(0L)).toInt())
+    }
 
-    LaunchedEffect(canonicalUrl) {
-        elapsedSeconds = 0
+    LaunchedEffect(canonicalUrl, startedAtMillis) {
         while (true) {
-            delay(1000L)
-            elapsedSeconds++
+            elapsedMillis = ((System.currentTimeMillis() - startedAtMillis).coerceAtLeast(0L)).toInt()
+            delay(250L)
         }
     }
 
-    val estimateRange = when (platform) {
-        PlatformSource.YOUTUBE -> "2-6 detik"
-        PlatformSource.INSTAGRAM, PlatformSource.TIKTOK -> "3-8 detik"
-        null -> "3-8 detik"
+    val elapsedSeconds = elapsedMillis / 1000
+    val (minEstSec, maxEstSec) = when (platform) {
+        PlatformSource.YOUTUBE,
+        PlatformSource.TWITCH,
+        PlatformSource.PINTEREST -> 3 to 7
+        PlatformSource.DAILYMOTION -> 4 to 9
+        PlatformSource.X,
+        PlatformSource.INSTAGRAM,
+        PlatformSource.TIKTOK,
+        PlatformSource.FACEBOOK -> 4 to 10
+        null -> 3 to 8
     }
-    val timingText = if (elapsedSeconds <= 8) {
-        "Perkiraan $estimateRange · ${elapsedSeconds}d"
+    val remainingMax = (maxEstSec - elapsedSeconds).coerceAtLeast(1)
+    val phaseStatus = when {
+        elapsedSeconds == 0 -> "Memverifikasi tautan..."
+        elapsedSeconds <= 2 -> "Mengambil metadata ${platform?.displayName ?: "media"}..."
+        elapsedSeconds <= maxEstSec -> "Menyiapkan opsi audio & video..."
+        else -> "Menunggu respons server sumber..."
+    }
+    val timingText = if (elapsedSeconds <= maxEstSec) {
+        "Sisa ±$remainingMax detik (${elapsedSeconds}d)"
     } else {
-        "Menyambung ke server sumber · ${elapsedSeconds}d"
+        "Menunggu respons server (${elapsedSeconds}d)"
     }
+
+    val expectedMidMs = ((minEstSec + maxEstSec) * 500f).coerceAtLeast(2500f)
+    val rawProgress = (1.0 - exp(-elapsedMillis.toDouble() / expectedMidMs)).toFloat().coerceIn(0.08f, 0.92f)
+    val animatedProgress by animateFloatAsState(
+        targetValue = rawProgress,
+        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+        label = "periksaEtaProgress"
+    )
 
     Surface(
         color = colors.surface,
@@ -954,7 +1093,7 @@ private fun LoadingPreviewCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Mengambil informasi media...",
+                    text = phaseStatus,
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.textPrimary,
                     modifier = Modifier.weight(1f)
@@ -967,6 +1106,7 @@ private fun LoadingPreviewCard(
                 }
             }
             LinearProgressIndicator(
+                progress = { animatedProgress },
                 color = colors.accentPrimary,
                 trackColor = colors.surfaceMuted,
                 modifier = Modifier
@@ -993,100 +1133,107 @@ private fun LoadingPreviewCard(
 
 @Composable
 private fun ErrorPreviewCard(
+    code: GrabOxErrorCode,
     message: String,
     onRetry: () -> Unit,
     onClear: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
-    val clearInteraction = remember { MutableInteractionSource() }
-    val retryInteraction = remember { MutableInteractionSource() }
-    val clearPressed by clearInteraction.collectIsPressedAsState()
-    val retryPressed by retryInteraction.collectIsPressedAsState()
-    val clearScale by animateFloatAsState(
-        targetValue = if (clearPressed) 0.97f else 1f,
-        animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMedium),
-        label = "errorClearScale"
-    )
-    val retryScale by animateFloatAsState(
-        targetValue = if (retryPressed) 0.97f else 1f,
-        animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMedium),
-        label = "errorRetryScale"
-    )
+    val isUrlGuide = code == GrabOxErrorCode.ERR_URL_INVALID
+    val badgeBg = if (isUrlGuide) colors.accentTint else colors.errorContainer
+    val badgeTint = if (isUrlGuide) colors.onAccentTint else colors.onError
 
     Surface(
-        color = colors.errorContainer,
+        color = colors.surface,
         shape = RoundedCornerShape(20.dp),
-        border = BorderStroke(0.5.dp, colors.onError.copy(alpha = 0.25f)),
+        border = BorderStroke(1.dp, colors.divider),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
-                verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Warning,
-                    contentDescription = "Kesalahan",
-                    tint = colors.onError,
-                    modifier = Modifier.size(20.dp)
-                )
-                Text(
-                    text = message,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.onError,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Button(
-                    onClick = onClear,
-                    interactionSource = clearInteraction,
-                    shape = RoundedCornerShape(14.dp),
-                    elevation = null,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.surface,
-                        contentColor = colors.textPrimary
-                    ),
+                Box(
                     modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .graphicsLayer {
-                            scaleX = clearScale
-                            scaleY = clearScale
-                        }
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(badgeBg),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = "Bersihkan",
-                        style = MaterialTheme.typography.labelLarge
+                    Icon(
+                        imageVector = if (isUrlGuide) Icons.Rounded.Info else Icons.Rounded.Warning,
+                        contentDescription = if (isUrlGuide) "Panduan tautan" else "Kesalahan",
+                        tint = badgeTint,
+                        modifier = Modifier.size(20.dp)
                     )
                 }
-                Button(
-                    onClick = onRetry,
-                    interactionSource = retryInteraction,
-                    shape = RoundedCornerShape(14.dp),
-                    elevation = null,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.errorPrimary,
-                        contentColor = colors.onErrorPrimary
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .graphicsLayer {
-                            scaleX = retryScale
-                            scaleY = retryScale
-                        }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
-                        text = "Coba Lagi",
-                        style = MaterialTheme.typography.labelLarge
+                        text = if (isUrlGuide) "Tautan belum dikenali" else "Gagal memuat media",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.textPrimary
                     )
+                    Text(
+                        text = if (isUrlGuide) {
+                            "Masukkan tautan yang valid dari YouTube, Instagram, TikTok, X, Facebook, Pinterest, Dailymotion, atau Twitch."
+                        } else {
+                            message
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                }
+            }
+
+            if (isUrlGuide) {
+                TactileTintedButton(
+                    label = "Bersihkan Tautan",
+                    onClick = onClear,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onClear,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, colors.divider),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.textPrimary),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                    ) {
+                        Text(
+                            text = "Bersihkan",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                    Button(
+                        onClick = onRetry,
+                        shape = RoundedCornerShape(14.dp),
+                        elevation = null,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accentPrimary,
+                            contentColor = colors.onAccent
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                    ) {
+                        Text(
+                            text = "Coba Lagi",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
                 }
             }
         }
@@ -1098,7 +1245,18 @@ private fun ReadyPreviewCard(
     state: PreviewPanelState.Ready,
     customFileName: TextFieldValue,
     customCreator: TextFieldValue,
-    onSelectFormat: (OutputFormat) -> Unit,
+    onSelectPreviewTab: (PreviewSectionTab) -> Unit,
+    onSelectEditTargetFormat: (OutputFormat) -> Unit,
+    onDiscoveredPreviewDuration: (Long) -> Unit,
+    onUpdateTrimRange: (Long, Long) -> Unit,
+    onUpdateFadeIn: (Int) -> Unit,
+    onUpdateFadeOut: (Int) -> Unit,
+    onUpdateVolumePercent: (Int) -> Unit,
+    onResetEditConfig: () -> Unit,
+    onCompleteEdit: () -> Unit,
+    onRequestScrollToPreviewPlayer: () -> Unit,
+    onRequestScrollToReadyDownload: () -> Unit,
+    onSelectCustomThumbnail: (String?) -> Unit,
     onSelectBitrate: (AudioBitrate) -> Unit,
     onSelectVideoQuality: (VideoQualityOption) -> Unit,
     onSelectCarouselClip: (Int) -> Unit,
@@ -1116,10 +1274,55 @@ private fun ReadyPreviewCard(
     val activeClip = preview.carouselClips.getOrNull(preview.selectedClipIndex)
     val displayTitle = activeClip?.title ?: preview.title
     val displayThumb = activeClip?.thumbnailUrl ?: preview.thumbnailUrl
+    val hasCustomThumbnail = !state.customThumbnailUriString.isNullOrBlank()
+    val activeThumbnailModel: Any? = state.customThumbnailUriString ?: displayThumb
     val displayDuration = activeClip?.durationSeconds ?: preview.durationSeconds
     val availableQualities = remember(activeClip, preview.videoQualities) {
         (activeClip?.videoQualities ?: preview.videoQualities)
             .sortedByDescending { it.height }
+    }
+
+    val galleryCoverLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { pickedUri ->
+        if (pickedUri != null) {
+            onSelectCustomThumbnail(pickedUri.toString())
+        }
+    }
+    val openGalleryCoverPicker = {
+        runCatching {
+            galleryCoverLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        }
+        Unit
+    }
+
+    val activeAudioStreamUrl = activeClip?.audioPreviewUrl ?: preview.audioPreviewUrl
+    val activeVideoStreamUrl = activeClip?.videoPreviewUrl ?: preview.videoPreviewUrl
+    val activeCompanionAudioUrl = activeClip?.companionAudioUrl ?: preview.companionAudioUrl
+    val activeStreamHeaders = activeClip?.previewHeaders?.takeIf { it.isNotEmpty() } ?: preview.previewHeaders
+    val activeEditTarget = state.editTargetSelection
+    val isEditingMediaPreview = state.selectedTab == PreviewSectionTab.EDIT && activeEditTarget != null
+    val targetStreamUrl = when (activeEditTarget) {
+        OutputFormat.MP3 -> activeAudioStreamUrl ?: activeVideoStreamUrl
+        OutputFormat.MP4 -> activeVideoStreamUrl ?: activeAudioStreamUrl
+        null -> null
+    }
+    val totalDurationMs = state.activeDurationMs()
+    val previewController = rememberGrabOxPreviewController(
+        mode = activeEditTarget,
+        streamUrl = targetStreamUrl,
+        companionAudioUrl = if (activeEditTarget == OutputFormat.MP4) activeCompanionAudioUrl else null,
+        headers = activeStreamHeaders,
+        editConfig = state.editConfig,
+        totalDurationMs = totalDurationMs,
+        isActive = isEditingMediaPreview,
+        onDurationDiscovered = onDiscoveredPreviewDuration
+    )
+    val resolvedDurationMs = totalDurationMs.takeIf { it > 0L } ?: previewController.durationMs
+    val appliedEditForFormat = state.editConfig.takeIf {
+        it.isApplied && it.targetFormat == state.selectedFormat && it.hasAnyEdits(resolvedDurationMs)
     }
 
     Surface(
@@ -1138,48 +1341,130 @@ private fun ReadyPreviewCard(
                 ),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (!displayThumb.isNullOrBlank()) {
+            if (activeThumbnailModel != null || isEditingMediaPreview) {
                 val thumbContext = LocalContext.current
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(132.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(colors.surfaceMuted)
-                ) {
-                    AnimatedContent(
-                        targetState = preview.selectedClipIndex to displayThumb,
-                        contentKey = { it },
-                        transitionSpec = {
-                            val forward = targetState.first >= initialState.first
-                            val enterAnim = slideInHorizontally(
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                    stiffness = Spring.StiffnessMedium
+                AnimatedContent(
+                    targetState = Triple(isEditingMediaPreview, activeEditTarget, activeThumbnailModel),
+                    contentKey = { (isEdit, mode, _) -> if (isEdit && mode != null) "player_${mode.name}" else "thumb" },
+                    transitionSpec = {
+                        fadeIn(tween(220)) togetherWith fadeOut(tween(180))
+                    },
+                    label = "previewMediaSlotTransition"
+                ) { (showPlayer, editMode, thumbModel) ->
+                    if (showPlayer && editMode != null) {
+                        EditMediaPlayerSurface(
+                            mode = editMode,
+                            controller = previewController,
+                            thumbnailUrl = thumbModel?.toString(),
+                            title = displayTitle,
+                            editConfig = state.editConfig,
+                            totalDurationMs = resolvedDurationMs,
+                            onRetryStream = {
+                                previewController.reload(
+                                    mode = editMode,
+                                    streamUrl = targetStreamUrl,
+                                    companionAudioUrl = if (editMode == OutputFormat.MP4) activeCompanionAudioUrl else null,
+                                    headers = activeStreamHeaders,
+                                    initialPositionMs = state.editConfig.trimStartMs,
+                                    onDurationDiscovered = onDiscoveredPreviewDuration
                                 )
-                            ) { width -> if (forward) width / 5 else -width / 5 } +
-                                fadeIn(tween(240)) +
-                                scaleIn(initialScale = 0.96f, animationSpec = tween(240))
-                            val exitAnim = slideOutHorizontally(
-                                animationSpec = tween(200)
-                            ) { width -> if (forward) -width / 5 else width / 5 } +
-                                fadeOut(tween(180))
-                            (enterAnim togetherWith exitAnim).using(
-                                SizeTransform(clip = true)
-                            )
-                        },
-                        modifier = Modifier.fillMaxSize(),
-                        label = "clipThumbTransition"
-                    ) { (_, thumbUrl) ->
-                        AsyncImage(
-                            model = ImageRequest.Builder(thumbContext)
-                                .data(thumbUrl)
-                                .crossfade(220)
-                                .build(),
-                            contentDescription = "Thumbnail $displayTitle",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
+                            }
                         )
+                    } else if (thumbModel != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(142.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(colors.surfaceMuted)
+                        ) {
+                            AnimatedContent(
+                                targetState = preview.selectedClipIndex to thumbModel,
+                                contentKey = { it },
+                                transitionSpec = {
+                                    val forward = targetState.first >= initialState.first
+                                    val enterAnim = slideInHorizontally(
+                                        animationSpec = spring(
+                                            dampingRatio = Spring.DampingRatioNoBouncy,
+                                            stiffness = Spring.StiffnessMedium
+                                        )
+                                    ) { width -> if (forward) width / 5 else -width / 5 } +
+                                        fadeIn(tween(240)) +
+                                        scaleIn(initialScale = 0.96f, animationSpec = tween(240))
+                                    val exitAnim = slideOutHorizontally(
+                                        animationSpec = tween(200)
+                                    ) { width -> if (forward) -width / 5 else width / 5 } +
+                                        fadeOut(tween(180))
+                                    (enterAnim togetherWith exitAnim).using(
+                                        SizeTransform(clip = true)
+                                    )
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                                label = "clipThumbTransition"
+                            ) { (_, activeThumb) ->
+                                AsyncImage(
+                                    model = ImageRequest.Builder(thumbContext)
+                                        .data(activeThumb)
+                                        .crossfade(220)
+                                        .build(),
+                                    contentDescription = "Thumbnail $displayTitle",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    color = colors.accentPrimary,
+                                    shape = CircleShape,
+                                    shadowElevation = 2.dp,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable(onClick = openGalleryCoverPicker)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(id = R.drawable.ic_gallery),
+                                            contentDescription = null,
+                                            tint = colors.onAccent,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = if (hasCustomThumbnail) "Cover Galeri ✓" else "Ganti Cover",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = colors.onAccent
+                                        )
+                                    }
+                                }
+                                if (hasCustomThumbnail) {
+                                    Surface(
+                                        color = colors.surface.copy(alpha = 0.94f),
+                                        shape = CircleShape,
+                                        border = BorderStroke(0.8.dp, colors.divider),
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .clickable { onSelectCustomThumbnail(null) }
+                                    ) {
+                                        Text(
+                                            text = "Asli",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = colors.textPrimary,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1245,29 +1530,34 @@ private fun ReadyPreviewCard(
                 }
             }
 
-            // Smooth Apple-style sliding segmented control
-            SlidingFormatToggle(
-                selectedFormat = state.selectedFormat,
-                onSelect = onSelectFormat
+            // 3-section sliding control filled with Cobalt Blue theme accent
+            SlidingSectionToggle(
+                selectedTab = state.selectedTab,
+                onSelect = { tab ->
+                    if (tab != PreviewSectionTab.EDIT) {
+                        previewController.pause()
+                    }
+                    onSelectPreviewTab(tab)
+                }
             )
 
             AnimatedContent(
-                targetState = state.selectedFormat,
+                targetState = state.selectedTab,
                 contentKey = { it },
                 transitionSpec = {
-                    val toVideo = targetState == OutputFormat.MP4
+                    val forward = targetState.ordinal >= initialState.ordinal
                     val enterAnim = slideInHorizontally(
                         animationSpec = spring(
                             dampingRatio = Spring.DampingRatioNoBouncy,
                             stiffness = Spring.StiffnessMedium
                         )
                     ) { fullWidth ->
-                        if (toVideo) fullWidth / 3 else -fullWidth / 3
+                        if (forward) fullWidth / 3 else -fullWidth / 3
                     } + fadeIn(tween(220))
                     val exitAnim = slideOutHorizontally(
                         animationSpec = tween(180)
                     ) { fullWidth ->
-                        if (toVideo) -fullWidth / 3 else fullWidth / 3
+                        if (forward) -fullWidth / 3 else fullWidth / 3
                     } + fadeOut(tween(150))
                     (enterAnim togetherWith exitAnim).using(
                         SizeTransform(clip = false)
@@ -1276,191 +1566,341 @@ private fun ReadyPreviewCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clipToBounds(),
-                label = "formatOptionSwitcher"
-            ) { format ->
-                if (format == OutputFormat.MP3) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val selectedBitrateIdx = AudioBitrate.entries.indexOf(state.selectedAudioBitrate)
-                        SlidingGridSelector(
-                            items = AudioBitrate.entries,
-                            selectedIndex = selectedBitrateIdx,
-                            rowHeight = 48.dp,
-                            onSelect = onSelectBitrate
-                        ) { bitrate, isSelected ->
-                            val textColor by animateColorAsState(
-                                targetValue = if (isSelected) colors.onAccent else colors.textPrimary,
-                                animationSpec = spring(
-                                    dampingRatio = 0.85f,
-                                    stiffness = Spring.StiffnessMediumLow
-                                ),
-                                label = "bitrateFg"
-                            )
-                            Text(
-                                text = bitrate.label,
-                                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                                color = textColor,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        val audioContext = LocalContext.current
-                        AnimatedContent(
-                            targetState = state.selectedAudioBitrate to displayDuration,
-                            transitionSpec = {
-                                fadeIn(tween(220)) togetherWith fadeOut(tween(150))
-                            },
-                            label = "usageNoteAnim"
-                        ) { (bitrate, durSeconds) ->
-                            val usageText = if (durSeconds > 0) {
-                                val estimatedAudioBytes = durSeconds.toLong() * bitrate.kbps.toLong() * 125L
-                                val formattedEstimate = Formatter.formatShortFileSize(audioContext, estimatedAudioBytes)
-                                val rateHint = bitrate.usageNote
-                                    .substringAfter("(", "")
-                                    .removeSuffix(")")
-                                    .takeIf { it.isNotBlank() }
-                                if (rateHint != null) {
-                                    "Perkiraan ~$formattedEstimate ($rateHint)"
-                                } else {
-                                    "Perkiraan ~$formattedEstimate"
-                                }
-                            } else {
-                                bitrate.usageNote
+                label = "sectionOptionSwitcher"
+            ) { tab ->
+                when (tab) {
+                    PreviewSectionTab.MP3 -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (appliedEditForFormat != null) {
+                                ActiveEditAppliedChip(
+                                    summary = appliedEditForFormat.buildSummaryLabel(resolvedDurationMs),
+                                    onEditAgain = { onSelectPreviewTab(PreviewSectionTab.EDIT) }
+                                )
                             }
-                            Text(
-                                text = usageText,
-                                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                                color = colors.textSecondary
-                            )
-                        }
-                    }
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (availableQualities.isEmpty()) {
-                            Text(
-                                text = "Tidak ada resolusi MP4 yang tersedia.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.onError
-                            )
-                        } else {
-                            val context = LocalContext.current
-                            val selectedQualityIdx = availableQualities.indexOfFirst {
-                                it.height == state.selectedVideoQuality?.height
-                            }.coerceAtLeast(0)
+                            val selectedBitrateIdx = AudioBitrate.entries.indexOf(state.selectedAudioBitrate)
                             SlidingGridSelector(
-                                items = availableQualities,
-                                selectedIndex = selectedQualityIdx,
-                                rowHeight = 58.dp,
-                                onSelect = onSelectVideoQuality
-                            ) { option, isSelected ->
-                                val resTitle = if ((option.fps ?: 0) >= 50) {
-                                    "${option.height}p${option.fps}"
-                                } else {
-                                    "${option.height}p"
-                                }
-                                val codecTag = if (option.hasNativeH264) "H.264" else "VP9/HEVC"
-                                val sizePart = option.estimatedBytes?.let {
-                                    " · ~${Formatter.formatShortFileSize(context, it)}"
-                                }.orEmpty()
-                                val titleColor by animateColorAsState(
+                                items = AudioBitrate.entries,
+                                selectedIndex = selectedBitrateIdx,
+                                rowHeight = 48.dp,
+                                onSelect = onSelectBitrate
+                            ) { bitrate, isSelected ->
+                                val textColor by animateColorAsState(
                                     targetValue = if (isSelected) colors.onAccent else colors.textPrimary,
                                     animationSpec = spring(
                                         dampingRatio = 0.85f,
                                         stiffness = Spring.StiffnessMediumLow
                                     ),
-                                    label = "resTitleFg"
+                                    label = "bitrateFg"
                                 )
-                                val subColor by animateColorAsState(
-                                    targetValue = if (isSelected) colors.onAccent else colors.textSecondary,
-                                    animationSpec = spring(
-                                        dampingRatio = 0.85f,
-                                        stiffness = Spring.StiffnessMediumLow
-                                    ),
-                                    label = "resSubFg"
+                                Text(
+                                    text = bitrate.label,
+                                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                                    color = textColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                                ) {
-                                    Text(
-                                        text = resTitle,
-                                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                                        color = titleColor,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                            }
+                            val audioContext = LocalContext.current
+                            val effectiveAudioSecs = appliedEditForFormat
+                                ?.effectiveClipDurationMs(resolvedDurationMs)
+                                ?.div(1000L)
+                                ?.toInt()
+                                ?.takeIf { it > 0 }
+                                ?: displayDuration
+                            AnimatedContent(
+                                targetState = state.selectedAudioBitrate to effectiveAudioSecs,
+                                transitionSpec = {
+                                    fadeIn(tween(220)) togetherWith fadeOut(tween(150))
+                                },
+                                label = "usageNoteAnim"
+                            ) { (bitrate, durSeconds) ->
+                                val usageText = if (durSeconds > 0) {
+                                    val estimatedAudioBytes = durSeconds.toLong() * bitrate.kbps.toLong() * 125L
+                                    val formattedEstimate = Formatter.formatShortFileSize(audioContext, estimatedAudioBytes)
+                                    val rateHint = bitrate.usageNote
+                                        .substringAfter("(", "")
+                                        .removeSuffix(")")
+                                        .takeIf { it.isNotBlank() }
+                                    if (rateHint != null) {
+                                        "Perkiraan ~$formattedEstimate ($rateHint)"
+                                    } else {
+                                        "Perkiraan ~$formattedEstimate"
+                                    }
+                                } else {
+                                    bitrate.usageNote
+                                }
+                                Text(
+                                    text = usageText,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                    color = colors.textSecondary
+                                )
+                            }
+                        }
+                    }
+
+                    PreviewSectionTab.MP4 -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (appliedEditForFormat != null) {
+                                ActiveEditAppliedChip(
+                                    summary = appliedEditForFormat.buildSummaryLabel(resolvedDurationMs),
+                                    onEditAgain = { onSelectPreviewTab(PreviewSectionTab.EDIT) }
+                                )
+                            }
+                            if (availableQualities.isEmpty()) {
+                                Text(
+                                    text = "Tidak ada resolusi MP4 yang tersedia.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onError
+                                )
+                            } else {
+                                val context = LocalContext.current
+                                val selectedQualityIdx = availableQualities.indexOfFirst {
+                                    it.height == state.selectedVideoQuality?.height
+                                }.coerceAtLeast(0)
+                                SlidingGridSelector(
+                                    items = availableQualities,
+                                    selectedIndex = selectedQualityIdx,
+                                    rowHeight = 58.dp,
+                                    onSelect = onSelectVideoQuality
+                                ) { option, isSelected ->
+                                    val resTitle = if ((option.fps ?: 0) >= 50) {
+                                        "${option.height}p${option.fps}"
+                                    } else {
+                                        "${option.height}p"
+                                    }
+                                    val codecTag = if (option.hasNativeH264) "H.264" else "VP9/HEVC"
+                                    val scaledBytes = if (option.estimatedBytes != null &&
+                                        appliedEditForFormat != null &&
+                                        resolvedDurationMs > 0L
+                                    ) {
+                                        ((option.estimatedBytes * appliedEditForFormat.effectiveClipDurationMs(resolvedDurationMs)) / resolvedDurationMs)
+                                            .coerceAtLeast(100_000L)
+                                    } else {
+                                        option.estimatedBytes
+                                    }
+                                    val sizePart = scaledBytes?.let {
+                                        " · ~${Formatter.formatShortFileSize(context, it)}"
+                                    }.orEmpty()
+                                    val titleColor by animateColorAsState(
+                                        targetValue = if (isSelected) colors.onAccent else colors.textPrimary,
+                                        animationSpec = spring(
+                                            dampingRatio = 0.85f,
+                                            stiffness = Spring.StiffnessMediumLow
+                                        ),
+                                        label = "resTitleFg"
                                     )
-                                    Text(
-                                        text = "$codecTag$sizePart",
-                                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                                        color = subColor,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                    val subColor by animateColorAsState(
+                                        targetValue = if (isSelected) colors.onAccent else colors.textSecondary,
+                                        animationSpec = spring(
+                                            dampingRatio = 0.85f,
+                                            stiffness = Spring.StiffnessMediumLow
+                                        ),
+                                        label = "resSubFg"
                                     )
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Text(
+                                            text = resTitle,
+                                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                                            color = titleColor,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "$codecTag$sizePart",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                            color = subColor,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
+
+                    PreviewSectionTab.EDIT -> {
+                        EditSectionPanel(
+                            selectedTarget = activeEditTarget,
+                            editConfig = state.editConfig,
+                            totalDurationMs = resolvedDurationMs,
+                            currentPositionProvider = { previewController.currentPositionMs },
+                            isPlaying = previewController.isPlaying,
+                            seedKey = activeClip?.clipUrl ?: preview.canonicalUrl,
+                            activeThumbnailModel = activeThumbnailModel,
+                            hasCustomThumbnail = hasCustomThumbnail,
+                            onSelectTargetFormat = onSelectEditTargetFormat,
+                            onTogglePlayPause = {
+                                val willStartPlaying = !previewController.isPlaying
+                                val norm = state.editConfig.normalized(resolvedDurationMs)
+                                previewController.togglePlayPause(norm.trimStartMs, norm.trimEndMs)
+                                if (willStartPlaying) {
+                                    onRequestScrollToPreviewPlayer()
+                                }
+                            },
+                            onSeekTo = { targetMs -> previewController.seekTo(targetMs) },
+                            onUpdateTrimRange = onUpdateTrimRange,
+                            onUpdateFadeIn = onUpdateFadeIn,
+                            onUpdateFadeOut = onUpdateFadeOut,
+                            onUpdateVolumePercent = onUpdateVolumePercent,
+                            onPickCustomThumbnail = openGalleryCoverPicker,
+                            onResetCustomThumbnail = { onSelectCustomThumbnail(null) },
+                            onResetEdit = {
+                                previewController.seekTo(0L)
+                                onResetEditConfig()
+                            },
+                            onCompleteEdit = {
+                                previewController.pause()
+                                onCompleteEdit()
+                                onRequestScrollToReadyDownload()
+                            }
+                        )
+                    }
                 }
             }
 
-            val defaultBaseName = remember(displayTitle) {
-                FilenameSanitizer.sanitizeBaseName(displayTitle)
-            }
-            val originalCreator = remember(preview.creator) {
-                preview.creator.trim()
-            }
-            val selectedQualityTag = when (state.selectedFormat) {
-                OutputFormat.MP3 -> "${state.selectedAudioBitrate.kbps}kbps"
-                OutputFormat.MP4 -> state.selectedVideoQuality?.label?.replace(" ", "_") ?: "video"
-            }
-            val previewTargetFile = FilenameSanitizer.buildTargetFileName(
-                customName = customFileName.text,
-                originalTitle = displayTitle,
-                qualityTag = selectedQualityTag,
-                extension = state.selectedFormat.extension
-            )
+            AnimatedVisibility(
+                visible = state.selectedTab != PreviewSectionTab.EDIT,
+                enter = expandVertically(
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
+                ) + fadeIn(tween(220)),
+                exit = shrinkVertically(tween(180)) + fadeOut(tween(140))
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    val defaultBaseName = remember(displayTitle) {
+                        FilenameSanitizer.sanitizeBaseName(displayTitle)
+                    }
+                    val originalCreator = remember(preview.creator) {
+                        preview.creator.trim()
+                    }
+                    val baseQualityTag = when (state.selectedFormat) {
+                        OutputFormat.MP3 -> "${state.selectedAudioBitrate.kbps}kbps"
+                        OutputFormat.MP4 -> state.selectedVideoQuality?.label?.replace(" ", "_") ?: "video"
+                    }
+                    val selectedQualityTag = if (appliedEditForFormat != null) {
+                        "${baseQualityTag}_edit"
+                    } else {
+                        baseQualityTag
+                    }
+                    val previewTargetFile = FilenameSanitizer.buildTargetFileName(
+                        customName = customFileName.text,
+                        originalTitle = displayTitle,
+                        qualityTag = selectedQualityTag,
+                        extension = state.selectedFormat.extension
+                    )
 
-            MetadataInputField(
-                label = "Nama Berkas",
-                value = customFileName,
-                placeholder = "Masukkan nama berkas",
-                isModified = customFileName.text != defaultBaseName,
-                clearContentDescription = "Hapus nama berkas",
-                caption = "Disimpan sebagai: $previewTargetFile",
-                imeAction = ImeAction.Next,
-                onValueChange = onCustomFileNameChange,
-                onClear = onClearCustomFileName,
-                onReset = onResetCustomFileName,
-                onDone = { focusManager.clearFocus() }
-            )
+                    MetadataInputField(
+                        label = "Nama Berkas",
+                        value = customFileName,
+                        placeholder = "Masukkan nama berkas",
+                        isModified = customFileName.text != defaultBaseName,
+                        clearContentDescription = "Hapus nama berkas",
+                        caption = "Disimpan sebagai: $previewTargetFile",
+                        imeAction = ImeAction.Next,
+                        onValueChange = onCustomFileNameChange,
+                        onClear = onClearCustomFileName,
+                        onReset = onResetCustomFileName,
+                        onDone = { focusManager.clearFocus() }
+                    )
 
-            MetadataInputField(
-                label = "Artis atau Kreator",
-                value = customCreator,
-                placeholder = "Masukkan nama artis atau kreator",
-                isModified = originalCreator.isNotBlank() && customCreator.text != originalCreator,
-                clearContentDescription = "Hapus nama artis atau kreator",
-                imeAction = ImeAction.Done,
-                onValueChange = onCustomCreatorChange,
-                onClear = onClearCustomCreator,
-                onReset = onResetCustomCreator,
-                onDone = { focusManager.clearFocus() }
-            )
+                    MetadataInputField(
+                        label = "Artis atau Kreator",
+                        value = customCreator,
+                        placeholder = "Masukkan nama artis atau kreator",
+                        isModified = originalCreator.isNotBlank() && customCreator.text != originalCreator,
+                        clearContentDescription = "Hapus nama artis atau kreator",
+                        imeAction = ImeAction.Done,
+                        onValueChange = onCustomCreatorChange,
+                        onClear = onClearCustomCreator,
+                        onReset = onResetCustomCreator,
+                        onDone = { focusManager.clearFocus() }
+                    )
 
-            val ctaText = when (state.selectedFormat) {
-                OutputFormat.MP3 -> "Unduh MP3 · ${state.selectedAudioBitrate.label}"
-                OutputFormat.MP4 -> "Unduh MP4 · ${state.selectedVideoQuality?.let { if ((it.fps ?: 0) >= 50) "${it.height}p${it.fps}" else "${it.height}p" } ?: "Video"}"
+                    val ctaText = when (state.selectedFormat) {
+                        OutputFormat.MP3 -> {
+                            val suffix = if (appliedEditForFormat != null) " (Edit)" else ""
+                            "Unduh MP3 · ${state.selectedAudioBitrate.label}$suffix"
+                        }
+                        OutputFormat.MP4 -> {
+                            val resText = state.selectedVideoQuality?.let {
+                                if ((it.fps ?: 0) >= 50) "${it.height}p${it.fps}" else "${it.height}p"
+                            } ?: "Video"
+                            val suffix = if (appliedEditForFormat != null) " (Edit)" else ""
+                            "Unduh MP4 · $resText$suffix"
+                        }
+                    }
+
+                    TactilePrimaryButton(
+                        label = ctaText,
+                        enabled = state.selectedFormat == OutputFormat.MP3 || availableQualities.isNotEmpty(),
+                        onClick = {
+                            focusManager.clearFocus()
+                            onStartDownload()
+                        },
+                        iconRes = R.drawable.ic_download,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
+        }
+    }
+}
 
-            TactilePrimaryButton(
-                label = ctaText,
-                enabled = state.selectedFormat == OutputFormat.MP3 || availableQualities.isNotEmpty(),
-                onClick = {
-                    focusManager.clearFocus()
-                    onStartDownload()
-                },
-                iconRes = R.drawable.ic_download,
-                modifier = Modifier.fillMaxWidth()
-            )
+@Composable
+private fun ActiveEditAppliedChip(
+    summary: String,
+    onEditAgain: () -> Unit
+) {
+    val colors = LocalGrabOxColors.current
+    Surface(
+        color = colors.accentTint,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "Edit Aktif",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = colors.onAccentTint
+                )
+                Text(
+                    text = summary,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    color = colors.textPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Surface(
+                color = colors.accentPrimary,
+                shape = CircleShape,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable(onClick = onEditAgain)
+            ) {
+                Text(
+                    text = "Ubah",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = colors.onAccent,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
         }
     }
 }
@@ -1491,32 +1931,27 @@ private fun MetadataInputField(
     var fieldSizePx by remember { mutableStateOf(IntSize.Zero) }
     var isFieldFocused by remember { mutableStateOf(false) }
 
-    // Re-center after IME height animation, keyboard accessory bar, and BasicTextField internal cursor bringIntoView settle
-    LaunchedEffect(isFieldFocused, imeBottomPx, viewportHeightPx) {
+    // Bring into view once when focused so selection pin dragging never gets yanked mid-gesture
+    LaunchedEffect(isFieldFocused) {
         if (!isFieldFocused) return@LaunchedEffect
-        val padCapPx = with(density) { 160.dp.toPx() }
-        suspend fun centerFieldInViewport() {
-            val targetW = fieldSizePx.width.toFloat().coerceAtLeast(1f)
-            val targetH = fieldSizePx.height.toFloat().coerceAtLeast(1f)
-            val availableMargin = (viewportHeightPx - targetH).coerceAtLeast(0f)
-            val safePad = if (availableMargin > 0f) {
-                (availableMargin * 0.5f).coerceAtMost(padCapPx)
-            } else {
-                0f
-            }
-            bringIntoViewRequester.bringIntoView(
-                Rect(
-                    left = 0f,
-                    top = -safePad,
-                    right = targetW,
-                    bottom = targetH + safePad
-                )
-            )
+        val padCapPx = with(density) { 140.dp.toPx() }
+        delay(220L)
+        val targetW = fieldSizePx.width.toFloat().coerceAtLeast(1f)
+        val targetH = fieldSizePx.height.toFloat().coerceAtLeast(1f)
+        val availableMargin = (viewportHeightPx - targetH).coerceAtLeast(0f)
+        val safePad = if (availableMargin > 0f) {
+            (availableMargin * 0.45f).coerceAtMost(padCapPx)
+        } else {
+            0f
         }
-        delay(if (imeBottomPx > 0) 140L else 280L)
-        centerFieldInViewport()
-        delay(180L)
-        centerFieldInViewport()
+        bringIntoViewRequester.bringIntoView(
+            Rect(
+                left = 0f,
+                top = -safePad,
+                right = targetW,
+                bottom = targetH + safePad
+            )
+        )
     }
 
     Column(
@@ -1551,19 +1986,10 @@ private fun MetadataInputField(
             }
         }
 
-        val fieldBoxInteraction = remember { MutableInteractionSource() }
         Surface(
             color = colors.surfaceMuted,
             shape = RoundedCornerShape(14.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(
-                    interactionSource = fieldBoxInteraction,
-                    indication = null
-                ) {
-                    focusRequester.requestFocus()
-                    keyboardController?.show()
-                }
+            modifier = Modifier.fillMaxWidth()
         ) {
             Row(
                 modifier = Modifier
@@ -1581,7 +2007,8 @@ private fun MetadataInputField(
                     onValueChange = onValueChange,
                     textStyle = metaTextStyle,
                     cursorBrush = SolidColor(colors.accentPrimary),
-                    singleLine = true,
+                    singleLine = false,
+                    maxLines = 3,
                     keyboardOptions = KeyboardOptions(imeAction = imeAction),
                     keyboardActions = KeyboardActions(
                         onNext = { localFocusManager.moveFocus(FocusDirection.Next) },
@@ -1620,7 +2047,9 @@ private fun MetadataInputField(
                             onClear()
                             focusRequester.requestFocus()
                         },
-                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
@@ -1769,9 +2198,9 @@ private fun <T> SlidingGridSelector(
 }
 
 @Composable
-private fun SlidingFormatToggle(
-    selectedFormat: OutputFormat,
-    onSelect: (OutputFormat) -> Unit
+private fun SlidingSectionToggle(
+    selectedTab: PreviewSectionTab,
+    onSelect: (PreviewSectionTab) -> Unit
 ) {
     val colors = LocalGrabOxColors.current
 
@@ -1788,9 +2217,9 @@ private fun SlidingFormatToggle(
             )
             .padding(4.dp)
     ) {
-        val segmentWidth = maxWidth / 2
+        val segmentWidth = maxWidth / 3
         val thumbOffset by animateDpAsState(
-            targetValue = if (selectedFormat == OutputFormat.MP3) 0.dp else segmentWidth,
+            targetValue = segmentWidth * selectedTab.ordinal,
             animationSpec = spring(
                 dampingRatio = 0.88f,
                 stiffness = Spring.StiffnessMediumLow
@@ -1798,28 +2227,36 @@ private fun SlidingFormatToggle(
             label = "segmentSlide"
         )
 
+        // Solid Cobalt Blue theme fill for active section pill
         Box(
             modifier = Modifier
                 .offset(x = thumbOffset)
                 .width(segmentWidth)
                 .fillMaxHeight()
                 .clip(CircleShape)
-                .background(colors.surface)
+                .background(colors.accentPrimary)
         )
 
         Row(modifier = Modifier.fillMaxSize()) {
             SegmentTabItem(
-                label = "Audio MP3",
+                label = PreviewSectionTab.MP3.label,
                 iconRes = R.drawable.ic_audio,
-                selected = selectedFormat == OutputFormat.MP3,
-                onClick = { onSelect(OutputFormat.MP3) },
+                selected = selectedTab == PreviewSectionTab.MP3,
+                onClick = { onSelect(PreviewSectionTab.MP3) },
                 modifier = Modifier.weight(1f)
             )
             SegmentTabItem(
-                label = "Video MP4",
+                label = PreviewSectionTab.MP4.label,
                 iconRes = R.drawable.ic_video,
-                selected = selectedFormat == OutputFormat.MP4,
-                onClick = { onSelect(OutputFormat.MP4) },
+                selected = selectedTab == PreviewSectionTab.MP4,
+                onClick = { onSelect(PreviewSectionTab.MP4) },
+                modifier = Modifier.weight(1f)
+            )
+            SegmentTabItem(
+                label = PreviewSectionTab.EDIT.label,
+                iconRes = R.drawable.ic_edit,
+                selected = selectedTab == PreviewSectionTab.EDIT,
+                onClick = { onSelect(PreviewSectionTab.EDIT) },
                 modifier = Modifier.weight(1f)
             )
         }
@@ -1843,7 +2280,7 @@ private fun SegmentTabItem(
         label = "segmentPressAlpha"
     )
     val contentColor by animateColorAsState(
-        targetValue = if (selected) colors.textPrimary else colors.textSecondary,
+        targetValue = if (selected) colors.onAccent else colors.textSecondary,
         animationSpec = tween(180),
         label = "segmentText"
     )
@@ -1858,7 +2295,8 @@ private fun SegmentTabItem(
                 role = Role.Tab,
                 onClick = onClick
             )
-            .graphicsLayer { alpha = pressAlpha },
+            .graphicsLayer { alpha = pressAlpha }
+            .padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
     ) {
@@ -1866,14 +2304,16 @@ private fun SegmentTabItem(
             painter = painterResource(id = iconRes),
             contentDescription = null,
             tint = contentColor,
-            modifier = Modifier.size(18.dp)
+            modifier = Modifier.size(16.dp)
         )
-        Spacer(modifier = Modifier.width(6.dp))
+        Spacer(modifier = Modifier.width(4.dp))
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge,
+            style = MaterialTheme.typography.labelLarge.copy(fontSize = 12.5.sp),
             color = contentColor,
-            maxLines = 1
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -2008,27 +2448,76 @@ private fun SimplifiedQueueHistoryCard(
     onCancelJob: (String) -> Unit,
     onRetryJob: (String) -> Unit,
     onRemoveJob: (String) -> Unit,
+    onClearHistory: () -> Unit,
     onOpenMedia: (DownloadJob) -> Unit,
     onInspectJob: (DownloadJob) -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val scope = rememberCoroutineScope()
+    var removingJobIds by remember { mutableStateOf(setOf<String>()) }
+    var isClearingAll by remember { mutableStateOf(false) }
+
+    val hasClearableHistory = jobs.any { it.status.isTerminal && it.id !in removingJobIds }
 
     Surface(
         color = colors.surface,
         shape = RoundedCornerShape(20.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .animateContentSize()
+            .animateContentSize(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            Text(
-                text = "Unduhan",
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.textPrimary,
+            Row(
                 modifier = Modifier
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
-                    .semantics { heading() }
-            )
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Unduhan",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.textPrimary,
+                    modifier = Modifier.semantics { heading() }
+                )
+
+                AnimatedVisibility(
+                    visible = hasClearableHistory && !isClearingAll,
+                    enter = fadeIn(tween(180)) + scaleIn(initialScale = 0.9f, animationSpec = tween(180)),
+                    exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.9f, animationSpec = tween(150))
+                ) {
+                    Text(
+                        text = "Hapus Semua",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.onError,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                if (isClearingAll) return@clickable
+                                isClearingAll = true
+                                val targetIds = jobs.filter { it.status.isTerminal }.map { it.id }
+                                scope.launch {
+                                    // Smooth cascading collapse across visible history rows before bulk state purge
+                                    for (id in targetIds.take(8)) {
+                                        removingJobIds = removingJobIds + id
+                                        delay(32L)
+                                    }
+                                    removingJobIds = removingJobIds + targetIds
+                                    delay(250L)
+                                    onClearHistory()
+                                    removingJobIds = emptySet()
+                                    isClearingAll = false
+                                }
+                            }
+                            .padding(horizontal = 6.dp, vertical = 6.dp)
+                    )
+                }
+            }
 
             if (jobs.isEmpty()) {
                 Column(
@@ -2068,21 +2557,48 @@ private fun SimplifiedQueueHistoryCard(
                 }
             } else {
                 jobs.forEachIndexed { index, job ->
-                    if (index > 0) {
-                        HorizontalDivider(
-                            thickness = 0.5.dp,
-                            color = colors.divider,
-                            modifier = Modifier.padding(start = 68.dp, end = 16.dp)
-                        )
+                    key(job.id) {
+                        val isRemoving = job.id in removingJobIds
+                        AnimatedVisibility(
+                            visible = !isRemoving,
+                            enter = fadeIn(tween(220)) + expandVertically(
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
+                            ),
+                            exit = fadeOut(tween(190, easing = FastOutSlowInEasing)) +
+                                slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) { -it / 4 } +
+                                shrinkVertically(tween(230, easing = FastOutSlowInEasing))
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                if (index > 0) {
+                                    HorizontalDivider(
+                                        thickness = 0.5.dp,
+                                        color = colors.divider,
+                                        modifier = Modifier.padding(start = 68.dp, end = 16.dp)
+                                    )
+                                }
+                                CompactJobRow(
+                                    job = job,
+                                    onCancel = { onCancelJob(job.id) },
+                                    onRetry = { onRetryJob(job.id) },
+                                    onRemove = {
+                                        if (job.id !in removingJobIds) {
+                                            removingJobIds = removingJobIds + job.id
+                                            scope.launch {
+                                                delay(240L)
+                                                onRemoveJob(job.id)
+                                                removingJobIds = removingJobIds - job.id
+                                            }
+                                        }
+                                    },
+                                    onOpen = { onOpenMedia(job) },
+                                    onInspect = { onInspectJob(job) }
+                                )
+                            }
+                        }
                     }
-                    CompactJobRow(
-                        job = job,
-                        onCancel = { onCancelJob(job.id) },
-                        onRetry = { onRetryJob(job.id) },
-                        onRemove = { onRemoveJob(job.id) },
-                        onOpen = { onOpenMedia(job) },
-                        onInspect = { onInspectJob(job) }
-                    )
                 }
             }
         }
@@ -2231,7 +2747,9 @@ private fun CompactJobRow(
                 !job.status.isTerminal -> {
                     IconButton(
                         onClick = onCancel,
-                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
@@ -2243,7 +2761,9 @@ private fun CompactJobRow(
                 job.status == JobStatus.COMPLETED -> {
                     IconButton(
                         onClick = onOpen,
-                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
                     ) {
                         Icon(
                             painter = painterResource(id = R.drawable.ic_open_external),
@@ -2254,7 +2774,9 @@ private fun CompactJobRow(
                     }
                     IconButton(
                         onClick = onRemove,
-                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Delete,
@@ -2267,7 +2789,9 @@ private fun CompactJobRow(
                 else -> {
                     IconButton(
                         onClick = onRetry,
-                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
@@ -2277,7 +2801,9 @@ private fun CompactJobRow(
                     }
                     IconButton(
                         onClick = onRemove,
-                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Delete,
@@ -2385,7 +2911,9 @@ private fun DownloadJobDetailOverlay(
                         }
                         IconButton(
                             onClick = onDismiss,
-                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,

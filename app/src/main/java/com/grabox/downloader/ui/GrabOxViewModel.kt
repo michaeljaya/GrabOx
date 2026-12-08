@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.grabox.downloader.data.DownloadHistoryStore
@@ -20,10 +21,12 @@ import com.grabox.downloader.domain.ErrorMapper
 import com.grabox.downloader.domain.FilenameSanitizer
 import com.grabox.downloader.domain.GrabOxErrorCode
 import com.grabox.downloader.domain.JobStatus
+import com.grabox.downloader.domain.MediaEditConfig
 import com.grabox.downloader.domain.MediaEngine
 import com.grabox.downloader.domain.MediaPreview
 import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.PlatformSource
+import com.grabox.downloader.domain.PreviewSectionTab
 import com.grabox.downloader.domain.UrlValidationResult
 import com.grabox.downloader.domain.UrlValidator
 import com.grabox.downloader.domain.VideoQualityOption
@@ -31,6 +34,7 @@ import com.grabox.downloader.service.DownloadForegroundService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,7 +51,8 @@ sealed interface PreviewPanelState {
     data object Empty : PreviewPanelState
     data class Loading(
         val canonicalUrl: String,
-        val platform: PlatformSource? = null
+        val platform: PlatformSource? = null,
+        val startedAtMillis: Long = System.currentTimeMillis()
     ) : PreviewPanelState
     data class Error(
         val code: GrabOxErrorCode,
@@ -56,10 +61,22 @@ sealed interface PreviewPanelState {
     ) : PreviewPanelState
     data class Ready(
         val preview: MediaPreview,
+        val selectedTab: PreviewSectionTab = PreviewSectionTab.MP3,
         val selectedFormat: OutputFormat = OutputFormat.MP3,
         val selectedAudioBitrate: AudioBitrate = AudioBitrate.KBPS_320,
-        val selectedVideoQuality: VideoQualityOption? = preview.videoQualities.firstOrNull()
-    ) : PreviewPanelState
+        val selectedVideoQuality: VideoQualityOption? = preview.videoQualities.firstOrNull(),
+        val editTargetSelection: OutputFormat? = null,
+        val editConfig: MediaEditConfig = MediaEditConfig.defaultFor(preview.durationSeconds),
+        val customThumbnailUriString: String? = null,
+        val discoveredDurationMs: Long = 0L
+    ) : PreviewPanelState {
+        fun activeDurationMs(): Long {
+            if (discoveredDurationMs > 0L) return discoveredDurationMs
+            val activeClip = preview.carouselClips.getOrNull(preview.selectedClipIndex)
+            val secs = (activeClip?.durationSeconds ?: preview.durationSeconds).coerceAtLeast(0)
+            return secs * 1000L
+        }
+    }
 }
 
 data class GrabOxUiState(
@@ -206,6 +223,7 @@ class GrabOxViewModel(
                     )
                     previewResult.fold(
                         onSuccess = { preview ->
+                            val latestVersion = mediaEngine.getExtractorVersion()
                             val initialClipQualities = if (preview.carouselClips.isNotEmpty()) {
                                 preview.carouselClips.first().videoQualities
                             } else {
@@ -222,13 +240,19 @@ class GrabOxViewModel(
                                 text = defaultCreator,
                                 selection = TextRange(defaultCreator.length)
                             )
+                            val initialDurationSecs = preview.carouselClips.firstOrNull()?.durationSeconds
+                                ?: preview.durationSeconds
                             _uiState.update {
                                 it.copy(
+                                    extractorVersion = latestVersion ?: it.extractorVersion,
                                     previewState = PreviewPanelState.Ready(
                                         preview = preview,
+                                        selectedTab = PreviewSectionTab.MP3,
                                         selectedFormat = OutputFormat.MP3,
                                         selectedAudioBitrate = AudioBitrate.KBPS_320,
-                                        selectedVideoQuality = initialClipQualities.firstOrNull()
+                                        selectedVideoQuality = initialClipQualities.firstOrNull(),
+                                        editTargetSelection = null,
+                                        editConfig = MediaEditConfig.defaultFor(initialDurationSecs)
                                     )
                                 )
                             }
@@ -258,10 +282,170 @@ class GrabOxViewModel(
         _uiState.update { it.copy(previewState = PreviewPanelState.Empty) }
     }
 
-    fun onSelectOutputFormat(format: OutputFormat) {
+    fun onSelectPreviewTab(tab: PreviewSectionTab) {
         _uiState.update { state ->
             val ready = state.previewState as? PreviewPanelState.Ready ?: return@update state
-            state.copy(previewState = ready.copy(selectedFormat = format))
+            val nextFormat = when (tab) {
+                PreviewSectionTab.MP3 -> OutputFormat.MP3
+                PreviewSectionTab.MP4 -> OutputFormat.MP4
+                PreviewSectionTab.EDIT -> ready.selectedFormat
+            }
+            state.copy(
+                previewState = ready.copy(
+                    selectedTab = tab,
+                    selectedFormat = nextFormat
+                )
+            )
+        }
+    }
+
+    fun onSelectEditTargetFormat(format: OutputFormat) {
+        _uiState.update { state ->
+            val ready = state.previewState as? PreviewPanelState.Ready ?: return@update state
+            val totalMs = ready.activeDurationMs()
+            val normalized = ready.editConfig
+                .copy(targetFormat = format)
+                .normalized(totalMs)
+            state.copy(
+                previewState = ready.copy(
+                    editTargetSelection = format,
+                    editConfig = normalized
+                )
+            )
+        }
+    }
+
+    fun onDiscoveredPreviewDuration(durationMs: Long) {
+        if (durationMs <= 0L) return
+        _uiState.update { state ->
+            val ready = state.previewState as? PreviewPanelState.Ready ?: return@update state
+            val discSeconds = ((durationMs + 500L) / 1000L).toInt().coerceAtLeast(1)
+            val clips = ready.preview.carouselClips
+            val activeIdx = ready.preview.selectedClipIndex
+            val updatedPreview = if (clips.isNotEmpty() && activeIdx in clips.indices) {
+                val clip = clips[activeIdx]
+                if (clip.durationSeconds > 0) ready.preview else {
+                    val updatedClips = clips.toMutableList().apply {
+                        this[activeIdx] = clip.copy(durationSeconds = discSeconds)
+                    }
+                    ready.preview.copy(
+                        carouselClips = updatedClips,
+                        durationSeconds = if (ready.preview.durationSeconds <= 0) discSeconds else ready.preview.durationSeconds
+                    )
+                }
+            } else if (ready.preview.durationSeconds <= 0) {
+                ready.preview.copy(durationSeconds = discSeconds)
+            } else {
+                ready.preview
+            }
+
+            val previousDefaultMs = ready.activeDurationMs()
+            val wasAtFullEnd = ready.editConfig.trimEndMs <= 0L ||
+                (previousDefaultMs > 0L && kotlin.math.abs(ready.editConfig.trimEndMs - previousDefaultMs) <= 950L)
+            val updatedEdit = if (wasAtFullEnd) {
+                ready.editConfig.copy(trimEndMs = durationMs).normalized(durationMs)
+            } else {
+                ready.editConfig.normalized(durationMs)
+            }
+            state.copy(
+                previewState = ready.copy(
+                    preview = updatedPreview,
+                    discoveredDurationMs = durationMs,
+                    editConfig = updatedEdit
+                )
+            )
+        }
+    }
+
+    fun onUpdateTrimRange(startMs: Long, endMs: Long) {
+        _uiState.update { state ->
+            val ready = state.previewState as? PreviewPanelState.Ready ?: return@update state
+            val totalMs = ready.activeDurationMs()
+            val updated = ready.editConfig
+                .copy(trimStartMs = startMs, trimEndMs = endMs, isApplied = false)
+                .normalized(totalMs)
+            if (updated == ready.editConfig) return@update state
+            state.copy(previewState = ready.copy(editConfig = updated))
+        }
+    }
+
+    fun onUpdateFadeIn(seconds: Int) {
+        _uiState.update { state ->
+            val ready = state.previewState as? PreviewPanelState.Ready ?: return@update state
+            val totalMs = ready.activeDurationMs()
+            val updated = ready.editConfig
+                .copy(fadeInSeconds = seconds, isApplied = false)
+                .normalized(totalMs)
+            if (updated == ready.editConfig) return@update state
+            state.copy(previewState = ready.copy(editConfig = updated))
+        }
+    }
+
+    fun onUpdateFadeOut(seconds: Int) {
+        _uiState.update { state ->
+            val ready = state.previewState as? PreviewPanelState.Ready ?: return@update state
+            val totalMs = ready.activeDurationMs()
+            val updated = ready.editConfig
+                .copy(fadeOutSeconds = seconds, isApplied = false)
+                .normalized(totalMs)
+            if (updated == ready.editConfig) return@update state
+            state.copy(previewState = ready.copy(editConfig = updated))
+        }
+    }
+
+    fun onUpdateVolumePercent(percent: Int) {
+        _uiState.update { state ->
+            val ready = state.previewState as? PreviewPanelState.Ready ?: return@update state
+            val totalMs = ready.activeDurationMs()
+            val updated = ready.editConfig
+                .copy(volumePercent = percent, isApplied = false)
+                .normalized(totalMs)
+            if (updated == ready.editConfig) return@update state
+            state.copy(previewState = ready.copy(editConfig = updated))
+        }
+    }
+
+    fun onSelectCustomThumbnail(uriString: String?) {
+        _uiState.update { state ->
+            val ready = state.previewState as? PreviewPanelState.Ready ?: return@update state
+            state.copy(previewState = ready.copy(customThumbnailUriString = uriString?.takeIf { it.isNotBlank() }))
+        }
+    }
+
+    fun onResetEditConfig() {
+        _uiState.update { state ->
+            val ready = state.previewState as? PreviewPanelState.Ready ?: return@update state
+            val activeClip = ready.preview.carouselClips.getOrNull(ready.preview.selectedClipIndex)
+            val secs = (activeClip?.durationSeconds ?: ready.preview.durationSeconds).coerceAtLeast(0)
+            val targetFmt = ready.editTargetSelection ?: ready.selectedFormat
+            state.copy(
+                previewState = ready.copy(
+                    editConfig = MediaEditConfig.defaultFor(secs, targetFmt)
+                )
+            )
+        }
+    }
+
+    fun onCompleteEdit() {
+        _uiState.update { state ->
+            val ready = state.previewState as? PreviewPanelState.Ready ?: return@update state
+            val targetFormat = ready.editTargetSelection ?: ready.selectedFormat
+            val totalMs = ready.activeDurationMs()
+            val norm = ready.editConfig.copy(targetFormat = targetFormat).normalized(totalMs)
+            val hasEdits = norm.hasAnyEdits(totalMs)
+            val targetTab = if (targetFormat == OutputFormat.MP3) {
+                PreviewSectionTab.MP3
+            } else {
+                PreviewSectionTab.MP4
+            }
+            state.copy(
+                previewState = ready.copy(
+                    selectedTab = targetTab,
+                    selectedFormat = targetFormat,
+                    editTargetSelection = targetFormat,
+                    editConfig = norm.copy(isApplied = hasEdits)
+                )
+            )
         }
     }
 
@@ -294,21 +478,25 @@ class GrabOxViewModel(
                     selection = TextRange(nextDefaultName.length)
                 )
             }
+            val nextFormat = ready.editTargetSelection ?: ready.selectedFormat
             state.copy(
                 previewState = ready.copy(
                     preview = ready.preview.copy(selectedClipIndex = clipIndex),
                     selectedVideoQuality = chosenClip.videoQualities.firstOrNull()
-                        ?: ready.preview.videoQualities.firstOrNull()
+                        ?: ready.preview.videoQualities.firstOrNull(),
+                    discoveredDurationMs = 0L,
+                    editConfig = MediaEditConfig.defaultFor(chosenClip.durationSeconds, nextFormat)
                 )
             )
         }
     }
 
     fun onCustomFileNameChanged(value: TextFieldValue) {
-        customFileNameField = if (value.text.length > 100) {
-            value.copy(text = value.text.take(100))
-        } else {
-            value
+        val noNewline = value.text.replace("\r", "").replace("\n", " ")
+        customFileNameField = when {
+            noNewline.length > 100 -> value.copy(text = noNewline.take(100))
+            noNewline != value.text -> value.copy(text = noNewline)
+            else -> value
         }
     }
 
@@ -328,10 +516,11 @@ class GrabOxViewModel(
     }
 
     fun onCustomCreatorChanged(value: TextFieldValue) {
-        customCreatorField = if (value.text.length > 80) {
-            value.copy(text = value.text.take(80))
-        } else {
-            value
+        val noNewline = value.text.replace("\r", "").replace("\n", " ")
+        customCreatorField = when {
+            noNewline.length > 80 -> value.copy(text = noNewline.take(80))
+            noNewline != value.text -> value.copy(text = noNewline)
+            else -> value
         }
     }
 
@@ -386,7 +575,18 @@ class GrabOxViewModel(
             return
         }
 
-        val estimatedBytes = if (format == OutputFormat.MP4) selectedQuality?.estimatedBytes else null
+        val totalDurationMs = ready.activeDurationMs()
+        val appliedEdit = ready.editConfig.takeIf {
+            it.isApplied && it.targetFormat == format && it.hasAnyEdits(totalDurationMs)
+        }
+
+        val rawEstimatedBytes = if (format == OutputFormat.MP4) selectedQuality?.estimatedBytes else null
+        val estimatedBytes = if (rawEstimatedBytes != null && appliedEdit != null && totalDurationMs > 0L) {
+            val clipMs = appliedEdit.effectiveClipDurationMs(totalDurationMs)
+            ((rawEstimatedBytes * clipMs) / totalDurationMs).coerceAtLeast(100_000L)
+        } else {
+            rawEstimatedBytes
+        }
         if (!MediaStoreSaver.hasMinimumFreeSpace(getApplication(), estimatedBytes)) {
             _uiState.update {
                 it.copy(
@@ -396,14 +596,21 @@ class GrabOxViewModel(
             return
         }
 
-        val qualityLabel = when (format) {
+        val baseQualityLabel = when (format) {
             OutputFormat.MP3 -> ready.selectedAudioBitrate.label
             OutputFormat.MP4 -> selectedQuality?.label ?: "Terbaik"
         }
-        val qualityTag = when (format) {
+        val editSummary = appliedEdit?.buildSummaryLabel(totalDurationMs).orEmpty()
+        val qualityLabel = if (editSummary.isNotBlank()) {
+            "$baseQualityLabel • $editSummary"
+        } else {
+            baseQualityLabel
+        }
+        val baseQualityTag = when (format) {
             OutputFormat.MP3 -> "${ready.selectedAudioBitrate.kbps}kbps"
             OutputFormat.MP4 -> selectedQuality?.label?.replace(" ", "_") ?: "video"
         }
+        val qualityTag = if (appliedEdit != null) "${baseQualityTag}_edit" else baseQualityTag
         val targetFileName = FilenameSanitizer.buildTargetFileName(
             customName = rawCustomName,
             originalTitle = originalTitle,
@@ -422,6 +629,8 @@ class GrabOxViewModel(
             qualityLabel = qualityLabel,
             audioBitrate = if (format == OutputFormat.MP3) ready.selectedAudioBitrate else null,
             videoQuality = if (format == OutputFormat.MP4) selectedQuality else null,
+            editConfig = appliedEdit,
+            customThumbnailUriString = ready.customThumbnailUriString,
             playlistIndex = targetIndex,
             cachedInfoJsonPath = preview.cachedInfoJsonPath,
             status = JobStatus.QUEUED,
@@ -473,6 +682,14 @@ class GrabOxViewModel(
         persistHistory()
     }
 
+    fun clearAllHistory() {
+        _uiState.update { state ->
+            // Only remove completed/failed/cancelled history while keeping any active queue job intact
+            state.copy(jobs = state.jobs.filterNot { it.status.isTerminal })
+        }
+        persistHistory()
+    }
+
     fun updateExtractorEngine() {
         if (_uiState.value.isUpdatingEngine) return
         viewModelScope.launch {
@@ -500,9 +717,17 @@ class GrabOxViewModel(
 
     fun openDownloadedMedia(context: Context, job: DownloadJob) {
         val uriString = job.outputUriString ?: return
-        val uri = Uri.parse(uriString)
+        val rawUri = Uri.parse(uriString)
+        val safeUri = if (rawUri.scheme.equals("file", ignoreCase = true)) {
+            val filePath = rawUri.path ?: return
+            runCatching {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(filePath))
+            }.getOrNull() ?: return
+        } else {
+            rawUri
+        }
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, job.outputFormat.mimeType)
+            setDataAndType(safeUri, job.outputFormat.mimeType)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching {
@@ -517,8 +742,8 @@ class GrabOxViewModel(
     }
 
     private fun launchJobWorker(job: DownloadJob) {
-        var workerJob: Job? = null
         val coroutine = viewModelScope.launch {
+            val currentJob = currentCoroutineContext()[Job]
             downloadSemaphore.withPermit {
                 val appContext = getApplication<Application>()
                 val attemptWorkDir = File(appContext.cacheDir, "grabox_work/${job.id}_${System.nanoTime()}").apply { mkdirs() }
@@ -617,16 +842,17 @@ class GrabOxViewModel(
                         )
                     }
                 } finally {
-                    workerJob?.let { current ->
-                        activeCoroutines.remove(job.id, current)
-                    } ?: activeCoroutines.remove(job.id)
+                    if (currentJob != null) {
+                        activeCoroutines.remove(job.id, currentJob)
+                    } else {
+                        activeCoroutines.remove(job.id)
+                    }
                     runCatching { attemptWorkDir.deleteRecursively() }
                     syncForegroundService()
                     persistHistory()
                 }
             }
         }
-        workerJob = coroutine
         activeCoroutines[job.id] = coroutine
     }
 

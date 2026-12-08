@@ -21,8 +21,8 @@ android {
         applicationId = "com.grabox.downloader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.3.0"
+        versionCode = 9
+        versionName = "2.1.1"
         resourceConfigurations += listOf("in", "id", "en")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -110,6 +110,9 @@ dependencies {
     implementation(libs.androidx.material.icons.core)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.coil.compose)
+    implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.exoplayer.hls)
+    implementation(libs.androidx.media3.ui)
 
     implementation(libs.youtubedl.library)
     implementation(libs.youtubedl.ffmpeg)

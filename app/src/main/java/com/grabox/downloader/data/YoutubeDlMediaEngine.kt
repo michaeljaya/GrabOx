@@ -1,13 +1,18 @@
 package com.grabox.downloader.data
 
 import android.content.Context
+import android.media.MediaMetadataRetriever
+import android.net.Uri
 import com.grabox.downloader.domain.CarouselClip
 import com.grabox.downloader.domain.DownloadJob
 import com.grabox.downloader.domain.JobStatus
+import com.grabox.downloader.domain.MediaEditConfig
 import com.grabox.downloader.domain.MediaEngine
 import com.grabox.downloader.domain.MediaPreview
 import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.PlatformSource
+import com.grabox.downloader.domain.UrlValidationResult
+import com.grabox.downloader.domain.UrlValidator
 import com.grabox.downloader.domain.VideoQualityOption
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -40,12 +45,14 @@ class YoutubeDlMediaEngine(
 
     private val initialized = AtomicBoolean(false)
     private val autoUpdateAttempted = AtomicBoolean(false)
+    private val sessionForcedUpdateAttempted = AtomicBoolean(false)
     private val engineLock = ReentrantReadWriteLock()
     private val initLock = Any()
     private val sessionPreviewCache = ConcurrentHashMap<String, Pair<Long, MediaPreview>>()
     private val cancelledJobIds = ConcurrentHashMap.newKeySet<String>()
     private val metaProcessCounter = AtomicLong(0L)
     private val activeMetaProcessId = AtomicReference<String?>(null)
+    private val activeFfmpegProcesses = ConcurrentHashMap<String, Process>()
 
     override suspend fun ensureInitialized(): Result<Unit> = withContext(Dispatchers.IO) {
         if (initialized.get()) return@withContext Result.success(Unit)
@@ -65,7 +72,8 @@ class YoutubeDlMediaEngine(
         platform: PlatformSource
     ): Result<MediaPreview> = withContext(Dispatchers.IO) {
         runCatching {
-            val cached = sessionPreviewCache[canonicalUrl]
+            val normalizedTargetUrl = resolveAllowlistedShortlinkIfNeeded(canonicalUrl)
+            val cached = sessionPreviewCache[normalizedTargetUrl] ?: sessionPreviewCache[canonicalUrl]
             if (cached != null && (System.currentTimeMillis() - cached.first) < SESSION_PREVIEW_CACHE_MS) {
                 val cachedInfoPath = cached.second.cachedInfoJsonPath
                 if (cachedInfoPath == null || File(cachedInfoPath).exists()) {
@@ -73,44 +81,71 @@ class YoutubeDlMediaEngine(
                 }
             }
 
-            val (preview, jsonPayload) = if (platform == PlatformSource.YOUTUBE) {
-                try {
-                    // visionos/android_sdkless skip slow QuickJS challenges while keeping HD-4K streams
-                    val fastResult = fetchAndParsePreview(
-                        canonicalUrl = canonicalUrl,
-                        platform = platform,
-                        youtubePlayerClient = FAST_YOUTUBE_CLIENTS,
-                        retries = 1,
-                        socketTimeoutSeconds = 12
-                    )
-                    if (shouldRetryYoutubeWithDefaultClients(platform, fastResult.first.videoQualities)) {
+            val (preview, jsonPayload) = try {
+                fetchPreviewCore(normalizedTargetUrl, platform)
+            } catch (firstErr: Throwable) {
+                if (firstErr is InterruptedException || firstErr is CancellationException) {
+                    throw firstErr
+                }
+                if (shouldRetryAfterExtractorUpdate(firstErr.message) && !sessionForcedUpdateAttempted.get()) {
+                    sessionForcedUpdateAttempted.set(true)
+                    currentCoroutineContext().ensureActive()
+                    val updateRes = updateExtractor()
+                    if (updateRes.isSuccess) {
                         currentCoroutineContext().ensureActive()
-                        runCatching {
-                            pickRicherPreviewResult(fastResult, fetchDefaultPreview(canonicalUrl, platform))
-                        }.getOrElse { fallbackErr ->
-                            if (fallbackErr is InterruptedException || fallbackErr is CancellationException) {
-                                throw fallbackErr
-                            }
-                            fastResult
-                        }
+                        fetchPreviewCore(normalizedTargetUrl, platform)
                     } else {
-                        fastResult
-                    }
-                } catch (firstErr: Throwable) {
-                    if (firstErr is InterruptedException || firstErr is CancellationException) {
                         throw firstErr
                     }
-                    currentCoroutineContext().ensureActive()
-                    fetchDefaultPreview(canonicalUrl, platform)
+                } else {
+                    throw firstErr
                 }
-            } else {
-                fetchDefaultPreview(canonicalUrl, platform)
             }
 
-            val infoFile = writeMetaCacheFile(canonicalUrl, jsonPayload)
+            val infoFile = writeMetaCacheFile(normalizedTargetUrl, jsonPayload)
             val readyPreview = preview.copy(cachedInfoJsonPath = infoFile?.absolutePath)
             sessionPreviewCache[canonicalUrl] = System.currentTimeMillis() to readyPreview
+            sessionPreviewCache[normalizedTargetUrl] = System.currentTimeMillis() to readyPreview
             readyPreview
+        }
+    }
+
+    private suspend fun fetchPreviewCore(
+        canonicalUrl: String,
+        platform: PlatformSource
+    ): Pair<MediaPreview, String> {
+        return if (platform == PlatformSource.YOUTUBE) {
+            try {
+                // visionos/android_sdkless skip slow QuickJS challenges while keeping HD-4K streams
+                val fastResult = fetchAndParsePreview(
+                    canonicalUrl = canonicalUrl,
+                    platform = platform,
+                    youtubePlayerClient = FAST_YOUTUBE_CLIENTS,
+                    retries = 1,
+                    socketTimeoutSeconds = 12
+                )
+                if (shouldRetryYoutubeWithDefaultClients(platform, fastResult.first.videoQualities)) {
+                    currentCoroutineContext().ensureActive()
+                    runCatching {
+                        pickRicherPreviewResult(fastResult, fetchDefaultPreview(canonicalUrl, platform))
+                    }.getOrElse { fallbackErr ->
+                        if (fallbackErr is InterruptedException || fallbackErr is CancellationException) {
+                            throw fallbackErr
+                        }
+                        fastResult
+                    }
+                } else {
+                    fastResult
+                }
+            } catch (firstErr: Throwable) {
+                if (firstErr is InterruptedException || firstErr is CancellationException) {
+                    throw firstErr
+                }
+                currentCoroutineContext().ensureActive()
+                fetchDefaultPreview(canonicalUrl, platform)
+            }
+        } else {
+            fetchDefaultPreview(canonicalUrl, platform)
         }
     }
 
@@ -162,7 +197,7 @@ class YoutubeDlMediaEngine(
             addOption("--skip-download")
             addOption("--no-exec")
             addOption("--retries", retries)
-            if (platform == PlatformSource.YOUTUBE || platform == PlatformSource.TIKTOK) {
+            if (platform !in setOf(PlatformSource.INSTAGRAM, PlatformSource.FACEBOOK)) {
                 addOption("--no-playlist")
             }
             if (platform == PlatformSource.YOUTUBE && !youtubePlayerClient.isNullOrBlank()) {
@@ -223,7 +258,7 @@ class YoutubeDlMediaEngine(
                     useChunkedHttp = job.platform == PlatformSource.YOUTUBE,
                     useYoutubeAltClient = false,
                     useRelaxedFormat = false,
-                    embedThumbnail = job.outputFormat == OutputFormat.MP3
+                    embedThumbnail = job.outputFormat == OutputFormat.MP3 && job.customThumbnailUriString.isNullOrBlank()
                 )
 
                 try {
@@ -250,7 +285,7 @@ class YoutubeDlMediaEngine(
                         useChunkedHttp = false,
                         useYoutubeAltClient = false,
                         useRelaxedFormat = true,
-                        embedThumbnail = job.outputFormat == OutputFormat.MP3
+                        embedThumbnail = job.outputFormat == OutputFormat.MP3 && job.customThumbnailUriString.isNullOrBlank()
                     )
                     try {
                         runDownloadExecute(stage2Request, job, onProgress)
@@ -291,18 +326,41 @@ class YoutubeDlMediaEngine(
                 }
 
                 checkNotCancelled(job.id)
+                val editConfig = job.editConfig?.takeIf { it.isApplied }
+                val useRawAudioForEdit = job.outputFormat == OutputFormat.MP3 && editConfig != null
                 val expectedExt = job.outputFormat.extension
-                val producedFile = workDir.listFiles()
-                    ?.filter { it.isFile && it.length() > 0L && it.extension.equals(expectedExt, ignoreCase = true) }
-                    ?.maxByOrNull { it.lastModified() }
-                    ?: throw IOException("Berkas hasil .$expectedExt tidak ditemukan setelah FFmpeg selesai.")
+                val rawProducedFile = if (useRawAudioForEdit) {
+                    findNewestDownloadArtifact(workDir)
+                        ?: throw IOException("Berkas audio mentah tidak ditemukan setelah mengunduh.")
+                } else {
+                    workDir.listFiles()
+                        ?.filter { it.isFile && it.length() > 0L && it.extension.equals(expectedExt, ignoreCase = true) }
+                        ?.maxByOrNull { it.lastModified() }
+                        ?: throw IOException("Berkas hasil .$expectedExt tidak ditemukan setelah FFmpeg selesai.")
+                }
 
+                val editedFile = if (editConfig != null) {
+                    applyMediaEdits(
+                        jobId = job.id,
+                        inputFile = rawProducedFile,
+                        outputFormat = job.outputFormat,
+                        editConfig = editConfig,
+                        audioKbps = job.audioBitrate?.kbps ?: 320,
+                        workDir = workDir,
+                        onProgress = onProgress
+                    )
+                } else {
+                    rawProducedFile
+                }
+
+                checkNotCancelled(job.id)
                 applyCustomMetadataTags(
-                    inputFile = producedFile,
+                    inputFile = editedFile,
                     title = job.title,
                     artist = job.creator,
                     outputFormat = job.outputFormat,
                     thumbnailUrl = job.thumbnailUrl,
+                    customThumbnailUriString = job.customThumbnailUriString,
                     workDir = workDir
                 )
             }.onFailure { err ->
@@ -319,6 +377,210 @@ class YoutubeDlMediaEngine(
         VALID_BASELINE_JPEG
     }
 
+    internal data class PreviewStreams(
+        val audioUrl: String? = null,
+        val videoUrl: String? = null,
+        val companionAudioUrl: String? = null,
+        val headers: Map<String, String> = emptyMap()
+    )
+
+    private fun resolveFfmpegEnv(): Pair<File, String>? {
+        val ffmpegBin = File(appContext.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+        if (!ffmpegBin.exists()) return null
+        val packagesDir = File(appContext.noBackupFilesDir, "youtubedl-android/packages")
+        val ldLibPath = listOf(
+            File(packagesDir, "python/usr/lib"),
+            File(packagesDir, "ffmpeg/usr/lib"),
+            File(packagesDir, "aria2c/usr/lib")
+        ).joinToString(":") { it.absolutePath }
+        return ffmpegBin to ldLibPath
+    }
+
+    private fun findNewestDownloadArtifact(workDir: File): File? {
+        return workDir.listFiles()
+            ?.filter { file ->
+                file.isFile &&
+                    file.length() > 0L &&
+                    !file.name.endsWith(".part", ignoreCase = true) &&
+                    !file.name.endsWith(".ytdl", ignoreCase = true) &&
+                    !file.name.endsWith(".tmp", ignoreCase = true) &&
+                    !file.name.endsWith(".jpg", ignoreCase = true) &&
+                    !file.name.endsWith(".jpeg", ignoreCase = true) &&
+                    !file.name.endsWith(".webp", ignoreCase = true) &&
+                    !file.name.endsWith(".png", ignoreCase = true)
+            }
+            ?.maxByOrNull { it.lastModified() }
+    }
+
+    private suspend fun applyMediaEdits(
+        jobId: String,
+        inputFile: File,
+        outputFormat: OutputFormat,
+        editConfig: MediaEditConfig,
+        audioKbps: Int,
+        workDir: File,
+        onProgress: (progressPercent: Float, status: JobStatus, detail: String) -> Unit
+    ): File {
+        val (ffmpegBin, ldLibPath) = resolveFfmpegEnv()
+            ?: throw IOException("Komponen FFmpeg tidak tersedia untuk memproses edit.")
+
+        val actualDurationMs = probeMediaDurationMs(ffmpegBin, ldLibPath, inputFile)
+        val norm = editConfig.normalized(actualDurationMs)
+        val needsTrim = norm.hasTrim(actualDurationMs)
+        val needsAudioFx = norm.hasAudioEffects()
+
+        return when (outputFormat) {
+            OutputFormat.MP3 -> {
+                if (!needsTrim && !needsAudioFx && inputFile.extension.equals("mp3", ignoreCase = true)) {
+                    return inputFile
+                }
+                onProgress(
+                    99f,
+                    JobStatus.PROCESSING_FFMPEG,
+                    "Memangkas & memproses audio MP3 ($audioKbps kbps)..."
+                )
+                val outMp3 = File(workDir, "edited_${System.currentTimeMillis()}.mp3")
+                val cmd = buildAudioEditCommand(
+                    ffmpegBin = ffmpegBin.absolutePath,
+                    inputFile = inputFile,
+                    outputFile = outMp3,
+                    edit = norm,
+                    actualDurationMs = actualDurationMs,
+                    audioKbps = audioKbps
+                )
+                if (!runCancellableFfmpegCommand(jobId, cmd, ldLibPath, outMp3)) {
+                    outMp3.delete()
+                    checkNotCancelled(jobId)
+                    throw IOException("FFmpeg gagal memproses edit audio MP3.")
+                }
+                inputFile.delete()
+                outMp3
+            }
+            OutputFormat.MP4 -> {
+                if (!needsTrim && !needsAudioFx) {
+                    return inputFile
+                }
+                onProgress(
+                    99f,
+                    JobStatus.PROCESSING_FFMPEG,
+                    "Memangkas & memproses video MP4..."
+                )
+                var currentFile = inputFile
+                if (needsTrim) {
+                    val trimmedFile = File(workDir, "trim_mp4_${System.currentTimeMillis()}.mp4")
+                    val clipDurMs = norm.effectiveClipDurationMs(actualDurationMs)
+                    val trimCmd = buildVideoTrimCopyCommand(
+                        ffmpegBin = ffmpegBin.absolutePath,
+                        inputFile = currentFile,
+                        outputFile = trimmedFile,
+                        trimStartMs = norm.trimStartMs,
+                        clipDurationMs = clipDurMs
+                    )
+                    if (!runCancellableFfmpegCommand(jobId, trimCmd, ldLibPath, trimmedFile)) {
+                        trimmedFile.delete()
+                        checkNotCancelled(jobId)
+                        throw IOException("FFmpeg gagal memangkas video MP4.")
+                    }
+                    if (currentFile != trimmedFile) currentFile.delete()
+                    currentFile = trimmedFile
+                }
+
+                if (needsAudioFx && hasAudioStream(ffmpegBin, ldLibPath, currentFile)) {
+                    checkNotCancelled(jobId)
+                    // Probe trimmed output duration so keyframe-snapped end aligns with fade-out
+                    val currentDurMs = probeMediaDurationMs(ffmpegBin, ldLibPath, currentFile)
+                        .takeIf { it > 0L }
+                        ?: norm.effectiveClipDurationMs(actualDurationMs)
+                    val fxFile = File(workDir, "fx_mp4_${System.currentTimeMillis()}.mp4")
+                    val fxCmd = buildVideoAudioEffectsCommand(
+                        ffmpegBin = ffmpegBin.absolutePath,
+                        inputFile = currentFile,
+                        outputFile = fxFile,
+                        fadeInSeconds = norm.fadeInSeconds,
+                        fadeOutSeconds = norm.fadeOutSeconds,
+                        volumePercent = norm.volumePercent,
+                        clipDurationMs = currentDurMs
+                    )
+                    if (!runCancellableFfmpegCommand(jobId, fxCmd, ldLibPath, fxFile)) {
+                        fxFile.delete()
+                        checkNotCancelled(jobId)
+                        throw IOException("FFmpeg gagal memproses efek audio pada MP4.")
+                    }
+                    if (currentFile != fxFile) currentFile.delete()
+                    currentFile = fxFile
+                }
+                currentFile
+            }
+        }
+    }
+
+    private fun probeMediaDurationMs(ffmpegBin: File, ldLibPath: String, file: File): Long {
+        val mmrDuration = runCatching {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(file.absolutePath)
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull()
+                    ?.takeIf { it > 0L }
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }.getOrNull()
+        if (mmrDuration != null && mmrDuration > 0L) return mmrDuration
+
+        val infoOut = runCatching {
+            val proc = ProcessBuilder(listOf(ffmpegBin.absolutePath, "-hide_banner", "-i", file.absolutePath)).apply {
+                environment()["LD_LIBRARY_PATH"] = ldLibPath
+                redirectErrorStream(true)
+            }.start()
+            val text = proc.inputStream.bufferedReader().readText()
+            proc.waitFor()
+            text
+        }.getOrNull().orEmpty()
+
+        return parseFfmpegDurationMs(infoOut)
+    }
+
+    private fun hasAudioStream(ffmpegBin: File, ldLibPath: String, file: File): Boolean {
+        val infoOut = runCatching {
+            val proc = ProcessBuilder(listOf(ffmpegBin.absolutePath, "-hide_banner", "-i", file.absolutePath)).apply {
+                environment()["LD_LIBRARY_PATH"] = ldLibPath
+                redirectErrorStream(true)
+            }.start()
+            val text = proc.inputStream.bufferedReader().readText()
+            proc.waitFor()
+            text
+        }.getOrNull().orEmpty()
+        return infoOut.contains("Audio:")
+    }
+
+    private fun runCancellableFfmpegCommand(
+        jobId: String,
+        cmd: List<String>,
+        ldLibPath: String,
+        expectedOutput: File
+    ): Boolean {
+        if (cancelledJobIds.contains(jobId)) return false
+        return runCatching {
+            val process = ProcessBuilder(cmd).apply {
+                environment()["LD_LIBRARY_PATH"] = ldLibPath
+                redirectErrorStream(true)
+            }.start()
+            activeFfmpegProcesses[jobId] = process
+            try {
+                val output = process.inputStream.bufferedReader().readText()
+                val exitCode = process.waitFor()
+                val ok = exitCode == 0 && expectedOutput.exists() && expectedOutput.length() > 0L
+                if (!ok) {
+                    android.util.Log.w("GrabOxEngine", "FFmpeg edit exited ($exitCode): ${output.takeLast(600)}")
+                }
+                ok
+            } finally {
+                activeFfmpegProcesses.remove(jobId, process)
+            }
+        }.getOrDefault(false)
+    }
+
     internal data class RawFormatInfo(
         val formatId: String,
         val ext: String,
@@ -330,25 +592,87 @@ class YoutubeDlMediaEngine(
         val approxBytes: Long? = null
     )
 
+    private fun stageCustomThumbnailFile(
+        uriString: String?,
+        ffmpegBin: File,
+        ldLibPath: String,
+        workDir: File
+    ): File? {
+        val rawStr = uriString?.takeIf { it.isNotBlank() } ?: return null
+        val uri = runCatching { Uri.parse(rawStr) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("content", ignoreCase = true)) return null
+
+        val rawTemp = File(workDir, "gallery_cover_raw_${System.currentTimeMillis()}.tmp")
+        val normOut = File(workDir, "gallery_cover_norm_${System.currentTimeMillis()}.jpg")
+        return try {
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                rawTemp.outputStream().use { out ->
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > 12L * 1024L * 1024L) {
+                            throw IOException("Ukuran gambar galeri melebihi 12 MB.")
+                        }
+                        out.write(buf, 0, read)
+                    }
+                }
+            } ?: return null
+
+            if (!rawTemp.exists() || rawTemp.length() == 0L) return null
+            val normCmd = buildCoverNormalizationCommand(
+                ffmpegBin = ffmpegBin.absolutePath,
+                sourceFile = rawTemp,
+                stripAudioStream = false,
+                outputCoverFile = normOut
+            )
+            if (runFfmpegCommand(normCmd, ldLibPath, normOut)) {
+                normOut
+            } else {
+                normOut.delete()
+                null
+            }
+        } catch (_: Throwable) {
+            normOut.delete()
+            null
+        } finally {
+            rawTemp.delete()
+        }
+    }
+
     private fun applyCustomMetadataTags(
         inputFile: File,
         title: String,
         artist: String,
         outputFormat: OutputFormat,
         thumbnailUrl: String?,
+        customThumbnailUriString: String? = null,
         workDir: File
     ): File {
-        val ffmpegBin = File(appContext.applicationInfo.nativeLibraryDir, "libffmpeg.so")
-        if (!ffmpegBin.exists()) return inputFile
-
-        val packagesDir = File(appContext.noBackupFilesDir, "youtubedl-android/packages")
-        val ldLibPath = listOf(
-            File(packagesDir, "python/usr/lib"),
-            File(packagesDir, "ffmpeg/usr/lib"),
-            File(packagesDir, "aria2c/usr/lib")
-        ).joinToString(":") { it.absolutePath }
+        val (ffmpegBin, ldLibPath) = resolveFfmpegEnv() ?: return inputFile
+        val localCustomCover = stageCustomThumbnailFile(customThumbnailUriString, ffmpegBin, ldLibPath, workDir)
 
         if (outputFormat == OutputFormat.MP4) {
+            if (localCustomCover != null) {
+                val coverTagged = File(workDir, "tagged_cover_${System.currentTimeMillis()}.mp4")
+                val coverCmd = buildMp4MetadataAndCoverCommand(
+                    ffmpegBin = ffmpegBin.absolutePath,
+                    inputVideo = inputFile,
+                    coverImage = localCustomCover,
+                    title = title,
+                    artist = artist,
+                    outputFile = coverTagged
+                )
+                if (runFfmpegCommand(coverCmd, ldLibPath, coverTagged)) {
+                    localCustomCover.delete()
+                    inputFile.delete()
+                    return coverTagged
+                }
+                coverTagged.delete()
+            }
+            localCustomCover?.delete()
             val taggedFile = File(workDir, "tagged_${System.currentTimeMillis()}.mp4")
             val cmd = listOf(
                 ffmpegBin.absolutePath,
@@ -376,6 +700,25 @@ class YoutubeDlMediaEngine(
         var normalizedCover: File? = null
 
         try {
+            if (localCustomCover != null) {
+                val taggedFile = File(workDir, "tagged_${System.currentTimeMillis()}.mp3")
+                val cmd = buildMp3MetadataCommand(
+                    ffmpegBin = ffmpegBin.absolutePath,
+                    inputAudio = inputFile,
+                    externalCover = localCustomCover,
+                    includeAttachedCover = true,
+                    title = title,
+                    artist = artist,
+                    album = albumTag,
+                    outputFile = taggedFile
+                )
+                if (runFfmpegCommand(cmd, ldLibPath, taggedFile)) {
+                    inputFile.delete()
+                    return taggedFile
+                }
+                taggedFile.delete()
+            }
+
             if (coverStatus == Mp3CoverStatus.VALID_BASELINE_JPEG) {
                 val taggedFile = File(workDir, "tagged_${System.currentTimeMillis()}.mp3")
                 val cmd = buildMp3MetadataCommand(
@@ -480,6 +823,7 @@ class YoutubeDlMediaEngine(
                 inputFile
             }
         } finally {
+            localCustomCover?.delete()
             normalizedCover?.delete()
             downloadedCover?.delete()
         }
@@ -638,17 +982,20 @@ class YoutubeDlMediaEngine(
 
             when (job.outputFormat) {
                 OutputFormat.MP3 -> {
+                    val isEditRawAudio = job.editConfig?.isApplied == true
                     val kbps = job.audioBitrate?.kbps ?: 320
-                    addOption("-f", "bestaudio/best")
-                    addOption("-x")
-                    addOption("--audio-format", "mp3")
-                    addOption("--audio-quality", "${kbps}K")
-                    // Enforce MPEG-1 Layer III sample rate (44.1 kHz) so low-sample-rate clips never clamp at 160 kbps
-                    addOption("--postprocessor-args", "ExtractAudio+ffmpeg:-ar 44100")
-                    addOption("--embed-metadata")
-                    if (embedThumbnail) {
-                        addOption("--embed-thumbnail")
-                        addOption("--convert-thumbnails", "jpg")
+                    addOption("-f", "bestaudio/best[height<=720]/best")
+                    if (!isEditRawAudio) {
+                        addOption("-x")
+                        addOption("--audio-format", "mp3")
+                        addOption("--audio-quality", "${kbps}K")
+                        // Enforce MPEG-1 Layer III sample rate (44.1 kHz) so low-sample-rate clips never clamp at 160 kbps
+                        addOption("--postprocessor-args", "ExtractAudio+ffmpeg:-ar 44100")
+                        addOption("--embed-metadata")
+                        if (embedThumbnail) {
+                            addOption("--embed-thumbnail")
+                            addOption("--convert-thumbnails", "jpg")
+                        }
                     }
                 }
                 OutputFormat.MP4 -> {
@@ -714,6 +1061,7 @@ class YoutubeDlMediaEngine(
 
     override fun cancelJob(jobId: String) {
         cancelledJobIds.add(jobId)
+        activeFfmpegProcesses.remove(jobId)?.destroyForcibly()
         runCatching {
             YoutubeDL.getInstance().destroyProcessById(jobId)
         }
@@ -751,21 +1099,24 @@ class YoutubeDlMediaEngine(
     }
 
     override suspend fun autoUpdateStableIfNeeded(): Result<Boolean> = withContext(Dispatchers.IO) {
-        if (!autoUpdateAttempted.compareAndSet(false, true)) {
+        if (autoUpdateAttempted.get()) {
             return@withContext Result.success(false)
         }
         val prefs = appContext.getSharedPreferences(ENGINE_PREFS, Context.MODE_PRIVATE)
         val lastCheck = prefs.getLong(KEY_LAST_AUTO_UPDATE_MS, 0L)
         if ((System.currentTimeMillis() - lastCheck) < AUTO_UPDATE_INTERVAL_MS) {
+            autoUpdateAttempted.set(true)
             return@withContext Result.success(false)
         }
         // Let immediate user interaction (paste + Periksa) run unblocked before holding write lock
         kotlinx.coroutines.delay(1500L)
         val lock = engineLock.writeLock()
         if (!lock.tryLock()) {
+            // Do not permanently mark attempted if another request currently holds readLock
             return@withContext Result.success(false)
         }
         try {
+            autoUpdateAttempted.set(true)
             runCatching {
                 ensureInitialized().getOrThrow()
                 val status = YoutubeDL.getInstance().updateYoutubeDL(
@@ -804,7 +1155,14 @@ class YoutubeDlMediaEngine(
             return parseCarouselOrMultiEntry(root, entries, canonicalUrl, platform)
         }
 
-        val formats = root.optJSONArray("formats")
+        val rawFormats = root.optJSONArray("formats")
+        val formats = if (rawFormats != null && rawFormats.length() > 0) {
+            rawFormats
+        } else if (root.optString("url").startsWith("https://")) {
+            JSONArray().put(root)
+        } else {
+            rawFormats
+        }
         val qualities = extractVideoQualities(formats, platform)
         val hasAudioOrVideo = (formats?.length() ?: 0) > 0
         if (!hasAudioOrVideo || (qualities.isEmpty() && !hasAnyAudioFormat(formats))) {
@@ -814,16 +1172,17 @@ class YoutubeDlMediaEngine(
             throw IllegalStateException("Video unavailable")
         }
 
-        val title = root.optString("title").ifBlank {
-            root.optString("fulltitle").ifBlank { "Video ${platform.displayName}" }
+        val title = root.optNonNullString("title", "").ifBlank {
+            root.optNonNullString("fulltitle", "").ifBlank { "Video ${platform.displayName}" }
         }
-        val creator = root.optString("uploader").ifBlank {
-            root.optString("channel").ifBlank {
-                root.optString("creator").ifBlank { root.optString("uploader_id", "") }
+        val creator = root.optNonNullString("uploader", "").ifBlank {
+            root.optNonNullString("channel", "").ifBlank {
+                root.optNonNullString("creator", "").ifBlank { root.optNonNullString("uploader_id", "") }
             }
         }
         val thumbnail = pickBestThumbnail(root)
         val duration = root.optInt("duration", 0)
+        val previewStreams = extractPreviewStreams(root, null, formats, platform)
 
         return MediaPreview(
             canonicalUrl = canonicalUrl,
@@ -832,7 +1191,11 @@ class YoutubeDlMediaEngine(
             creator = creator,
             thumbnailUrl = thumbnail,
             durationSeconds = duration,
-            videoQualities = qualities
+            videoQualities = qualities,
+            audioPreviewUrl = previewStreams.audioUrl,
+            videoPreviewUrl = previewStreams.videoUrl,
+            companionAudioUrl = previewStreams.companionAudioUrl,
+            previewHeaders = previewStreams.headers
         )
     }
 
@@ -849,17 +1212,22 @@ class YoutubeDlMediaEngine(
             val entryFormats = entry.optJSONArray("formats")
             val entryQualities = extractVideoQualities(entryFormats, platform)
             if (entryQualities.isEmpty()) continue
+            val entryStreams = extractPreviewStreams(root, entry, entryFormats, platform)
 
             clips.add(
                 CarouselClip(
                     index = i + 1,
                     clipUrl = canonicalUrl,
-                    title = entry.optString("title").ifBlank {
-                        root.optString("title").ifBlank { "Klip Video ${i + 1}" }
+                    title = entry.optNonNullString("title", "").ifBlank {
+                        root.optNonNullString("title", "").ifBlank { "Klip Video ${i + 1}" }
                     },
                     thumbnailUrl = pickBestThumbnail(entry) ?: pickBestThumbnail(root),
                     durationSeconds = entry.optInt("duration", 0),
-                    videoQualities = entryQualities
+                    videoQualities = entryQualities,
+                    audioPreviewUrl = entryStreams.audioUrl,
+                    videoPreviewUrl = entryStreams.videoUrl,
+                    companionAudioUrl = entryStreams.companionAudioUrl,
+                    previewHeaders = entryStreams.headers
                 )
             )
         }
@@ -869,18 +1237,24 @@ class YoutubeDlMediaEngine(
         }
 
         val first = clips.first()
-        val creator = root.optString("uploader").ifBlank { root.optString("channel", "") }
+        val creator = root.optNonNullString("uploader", "").ifBlank {
+            root.optNonNullString("channel", "").ifBlank { root.optNonNullString("creator", "") }
+        }
 
         return MediaPreview(
             canonicalUrl = canonicalUrl,
             platform = platform,
-            title = root.optString("title").ifBlank { first.title },
+            title = root.optNonNullString("title", "").ifBlank { first.title },
             creator = creator,
             thumbnailUrl = first.thumbnailUrl ?: pickBestThumbnail(root),
             durationSeconds = first.durationSeconds,
             videoQualities = first.videoQualities,
             carouselClips = if (clips.size > 1) clips else emptyList(),
-            selectedClipIndex = 0
+            selectedClipIndex = 0,
+            audioPreviewUrl = first.audioPreviewUrl,
+            videoPreviewUrl = first.videoPreviewUrl,
+            companionAudioUrl = first.companionAudioUrl,
+            previewHeaders = first.previewHeaders
         )
     }
 
@@ -897,10 +1271,10 @@ class YoutubeDlMediaEngine(
                 val approxSize = f.optLong("filesize_approx", 0L).takeIf { it > 0L }
                 add(
                     RawFormatInfo(
-                        formatId = f.optString("format_id", ""),
-                        ext = f.optString("ext", ""),
-                        vcodec = f.optString("vcodec", "none"),
-                        acodec = f.optString("acodec", "none"),
+                        formatId = f.optNonNullString("format_id", ""),
+                        ext = f.optNonNullString("ext", ""),
+                        vcodec = f.optNonNullString("vcodec", "unknown"),
+                        acodec = f.optNonNullString("acodec", "unknown"),
                         height = f.optInt("height", 0),
                         fps = f.optInt("fps", 0),
                         exactBytes = exactSize,
@@ -916,17 +1290,70 @@ class YoutubeDlMediaEngine(
         if (formats == null) return false
         for (i in 0 until formats.length()) {
             val f = formats.optJSONObject(i) ?: continue
-            if (f.optString("acodec", "none") != "none") return true
+            val acodec = f.optNonNullString("acodec", "unknown")
+            val ext = f.optNonNullString("ext", "").lowercase(Locale.US)
+            if (acodec != "none" && ext !in STORYBOARD_EXTS) return true
         }
         return false
     }
 
+    private fun resolveAllowlistedShortlinkIfNeeded(canonicalUrl: String): String {
+        val uri = runCatching { java.net.URI(canonicalUrl) }.getOrNull() ?: return canonicalUrl
+        val host = uri.host?.lowercase()?.trimEnd('.') ?: return canonicalUrl
+        val path = uri.rawPath.orEmpty()
+        val needsResolve = host in setOf("pin.it", "www.pin.it", "fb.watch", "www.fb.watch") ||
+            (host.endsWith("facebook.com") && path.startsWith("/share"))
+        if (!needsResolve) return canonicalUrl
+
+        return runCatching {
+            var current = canonicalUrl
+            repeat(4) {
+                if (!current.startsWith("https://")) return@runCatching canonicalUrl
+                val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    requestMethod = "HEAD"
+                    connectTimeout = 7_000
+                    readTimeout = 7_000
+                    setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36")
+                }
+                try {
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val loc = conn.getHeaderField("Location").orEmpty()
+                        if (loc.isBlank()) return@runCatching current
+                        val nextUrl = URL(URL(current), loc).toString()
+                        val nextHost = runCatching { java.net.URI(nextUrl).host?.lowercase()?.trimEnd('.') }.getOrNull()
+                        if (!nextUrl.startsWith("https://") || nextHost == null || !UrlValidator.isAllowlistedHost(nextHost)) {
+                            return@runCatching current
+                        }
+                        current = nextUrl
+                    } else {
+                        return@runCatching current
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            current
+        }.getOrDefault(canonicalUrl).let { resolved ->
+            val revalidated = UrlValidator.validateAndNormalize(resolved)
+            if (revalidated is UrlValidationResult.Valid) revalidated.canonicalUrl else canonicalUrl
+        }
+    }
+
+    private fun shouldRetryAfterExtractorUpdate(rawMsg: String?): Boolean {
+        val lower = rawMsg.orEmpty().lowercase(Locale.US)
+        return "i/o operation on closed file" in lower ||
+            "cannot parse data" in lower ||
+            "unable to extract" in lower
+    }
+
     private fun pickBestThumbnail(obj: JSONObject): String? {
-        val direct = obj.optString("thumbnail").takeIf { it.startsWith("https://") }
+        val direct = obj.optNonNullString("thumbnail", "").takeIf { it.startsWith("https://") }
         if (direct != null) return direct
         val thumbs = obj.optJSONArray("thumbnails") ?: return null
         for (i in thumbs.length() - 1 downTo 0) {
-            val url = thumbs.optJSONObject(i)?.optString("url").orEmpty()
+            val url = thumbs.optJSONObject(i)?.optNonNullString("url", "").orEmpty()
             if (url.startsWith("https://")) return url
         }
         return null
@@ -958,6 +1385,13 @@ class YoutubeDlMediaEngine(
         const val MAX_COVER_BYTES = 307_200
         const val MAX_COVER_DOWNLOAD_BYTES = 5L * 1024L * 1024L
         const val MAX_ID3_INSPECT_BYTES = 5 * 1024 * 1024
+        private val STORYBOARD_EXTS = setOf("mhtml", "jpg", "jpeg", "png", "webp")
+
+        private fun JSONObject.optNonNullString(key: String, fallback: String): String {
+            if (!has(key) || isNull(key)) return fallback
+            val raw = optString(key, "").trim()
+            return if (raw.isEmpty() || raw.equals("null", ignoreCase = true)) fallback else raw
+        }
 
         private class CodecSizeTrack {
             var bestExact: Long? = null
@@ -993,16 +1427,21 @@ class YoutubeDlMediaEngine(
             val anyAudioTrack = CodecSizeTrack()
 
             for (f in formats) {
-                val isAudioOnly = f.vcodec == "none" && f.acodec != "none"
+                val extLower = f.ext.lowercase(Locale.US)
+                val vcodecLower = f.vcodec.lowercase(Locale.US)
+                val acodecLower = f.acodec.lowercase(Locale.US)
+                if (extLower in STORYBOARD_EXTS || vcodecLower == "images") continue
+
+                val isAudioOnly = vcodecLower == "none" && acodecLower != "none"
                 if (isAudioOnly) {
-                    if (f.ext.equals("m4a", ignoreCase = true) || f.acodec.startsWith("mp4a", ignoreCase = true)) {
+                    if (extLower == "m4a" || acodecLower.startsWith("mp4a")) {
                         m4aAudioTrack.record(f.exactBytes, f.approxBytes)
                     }
                     anyAudioTrack.record(f.exactBytes, f.approxBytes)
                     continue
                 }
 
-                if (f.vcodec == "none" || f.height <= 0) continue
+                if (vcodecLower == "none") continue
 
                 if (platform == PlatformSource.TIKTOK &&
                     f.formatId.contains("download", ignoreCase = true) &&
@@ -1011,23 +1450,35 @@ class YoutubeDlMediaEngine(
                     continue
                 }
 
-                val agg = byHeight.getOrPut(f.height) { HeightAggregate(f.height) }
+                val isUnmeasuredHeight = f.height <= 0
+                if (isUnmeasuredHeight && formats.any { it.height > 0 && it.vcodec.lowercase(Locale.US) != "none" && it.ext.lowercase(Locale.US) !in STORYBOARD_EXTS }) {
+                    // Only synthesize nominal buckets when no explicit height metadata exists for the stream
+                    continue
+                }
+
+                val effectiveHeight = when {
+                    f.height > 0 -> f.height
+                    f.formatId.contains("hd", ignoreCase = true) -> 720
+                    f.formatId.contains("sd", ignoreCase = true) -> 480
+                    else -> 360
+                }
+
+                val agg = byHeight.getOrPut(effectiveHeight) { HeightAggregate(effectiveHeight) }
                 if (f.fps > agg.maxFps) agg.maxFps = f.fps
 
-                val isH264 = f.vcodec.startsWith("avc1", ignoreCase = true) ||
-                    f.vcodec.startsWith("h264", ignoreCase = true) ||
-                    (f.ext.equals("mp4", ignoreCase = true) &&
-                        f.vcodec != "none" &&
-                        !f.vcodec.startsWith("vp", ignoreCase = true) &&
-                        !f.vcodec.startsWith("av01", ignoreCase = true) &&
-                        !f.vcodec.startsWith("hev", ignoreCase = true) &&
-                        !f.vcodec.startsWith("bytevc1", ignoreCase = true))
+                val isH264 = vcodecLower.startsWith("avc1") ||
+                    vcodecLower.startsWith("h264") ||
+                    (extLower == "mp4" &&
+                        !vcodecLower.startsWith("vp") &&
+                        !vcodecLower.startsWith("av01") &&
+                        !vcodecLower.startsWith("hev") &&
+                        !vcodecLower.startsWith("bytevc1"))
 
                 if (isH264) {
                     agg.hasNativeH264 = true
                 }
 
-                val isMuxed = f.acodec != "none"
+                val isMuxed = acodecLower != "none"
                 when {
                     isH264 && !isMuxed -> agg.h264VideoOnly.record(f.exactBytes, f.approxBytes)
                     isH264 && isMuxed -> agg.h264Muxed.record(f.exactBytes, f.approxBytes)
@@ -1038,14 +1489,30 @@ class YoutubeDlMediaEngine(
 
             val m4aAudioBytes = m4aAudioTrack.resolve()
             val anyAudioBytes = anyAudioTrack.resolve()
+            val allHeightsWereUnmeasured = formats.none {
+                it.height > 0 && it.vcodec.lowercase(Locale.US) != "none" && it.ext.lowercase(Locale.US) !in STORYBOARD_EXTS
+            }
 
             return byHeight.values.sortedByDescending { it.height }.map { agg ->
                 val fpsNote = if (agg.maxFps >= 50) "${agg.height}p${agg.maxFps}" else "${agg.height}p"
                 val codecTag = if (agg.hasNativeH264) "H.264" else "VP9/HEVC"
-                val label = if (platform == PlatformSource.YOUTUBE) "$fpsNote ($codecTag)" else "${agg.height}p"
+                val label = when {
+                    allHeightsWereUnmeasured && agg.height == 720 -> "HD"
+                    allHeightsWereUnmeasured && agg.height == 480 -> "SD"
+                    allHeightsWereUnmeasured -> "Standar"
+                    platform == PlatformSource.YOUTUBE -> "$fpsNote ($codecTag)"
+                    else -> "${agg.height}p"
+                }
 
-                val selector = when (platform) {
-                    PlatformSource.TIKTOK -> {
+                val selector = when {
+                    allHeightsWereUnmeasured -> {
+                        if (agg.height >= 720) {
+                            "best[format_id*=hd]/best[ext=mp4]/best"
+                        } else {
+                            "best[format_id*=sd]/best[ext=mp4]/best"
+                        }
+                    }
+                    platform == PlatformSource.TIKTOK -> {
                         "bestvideo[height=${agg.height}][vcodec^=avc1][format_id!*='download']+bestaudio/" +
                             "best[height=${agg.height}][vcodec^=avc1][format_id!*='download']/" +
                             "best[height<=${agg.height}][format_id!*='download'][ext=mp4]/" +
@@ -1110,6 +1577,29 @@ class YoutubeDlMediaEngine(
         }
 
         // Muxes MP3 using pure stream copy; never combine -frames:v 1 with -c:a copy because FFmpeg 7.x stops muxing audio early.
+        internal fun buildMp4MetadataAndCoverCommand(
+            ffmpegBin: String,
+            inputVideo: File,
+            coverImage: File,
+            title: String,
+            artist: String,
+            outputFile: File
+        ): List<String> = listOf(
+            ffmpegBin,
+            "-y",
+            "-i", inputVideo.absolutePath,
+            "-i", coverImage.absolutePath,
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+            "-map", "1:0",
+            "-c", "copy",
+            "-disposition:v:1", "attached_pic",
+            "-movflags", "+faststart",
+            "-metadata", "title=$title",
+            "-metadata", "artist=$artist",
+            outputFile.absolutePath
+        )
+
         internal fun buildMp3MetadataCommand(
             ffmpegBin: String,
             inputAudio: File,
@@ -1366,6 +1856,325 @@ class YoutubeDlMediaEngine(
             } else {
                 primary
             }
+        }
+
+        internal fun formatSec(ms: Long): String =
+            String.format(Locale.US, "%.3f", ms.coerceAtLeast(0L) / 1000.0)
+
+        internal fun parseFfmpegDurationMs(ffmpegOutput: String): Long {
+            val match = Regex("""Duration:\s*(\d+):(\d{2}):(\d{2})(?:\.(\d+))?""").find(ffmpegOutput)
+                ?: return 0L
+            val h = match.groupValues[1].toLongOrNull() ?: 0L
+            val m = match.groupValues[2].toLongOrNull() ?: 0L
+            val s = match.groupValues[3].toLongOrNull() ?: 0L
+            val fracRaw = match.groupValues[4].padEnd(3, '0').take(3)
+            val ms = fracRaw.toLongOrNull() ?: 0L
+            return ((h * 3600L) + (m * 60L) + s) * 1000L + ms
+        }
+
+        internal fun buildAudioFilterChain(
+            fadeInSeconds: Int,
+            fadeOutSeconds: Int,
+            volumePercent: Int,
+            clipDurationMs: Long,
+            resetPts: Boolean = false
+        ): String? {
+            val filters = mutableListOf<String>()
+            val clipSec = clipDurationMs.coerceAtLeast(0L) / 1000.0
+
+            if (fadeInSeconds > 0 && clipSec > 0.1) {
+                val safeIn = minOf(fadeInSeconds.toDouble(), clipSec * 0.5)
+                filters += String.format(Locale.US, "afade=t=in:st=0:d=%.3f", safeIn)
+            }
+            if (fadeOutSeconds > 0 && clipSec > 0.1) {
+                val safeOut = minOf(fadeOutSeconds.toDouble(), clipSec * 0.5)
+                val outStart = (clipSec - safeOut).coerceAtLeast(0.0)
+                filters += String.format(Locale.US, "afade=t=out:st=%.3f:d=%.3f", outStart, safeOut)
+            }
+
+            val clampedVol = volumePercent.coerceIn(0, MediaEditConfig.MAX_VOLUME_PERCENT)
+            if (clampedVol == 0) {
+                filters += "volume=0"
+            } else if (clampedVol != 100) {
+                val gain = clampedVol / 100.0
+                filters += String.format(Locale.US, "volume=%.2f", gain)
+                if (clampedVol > 100) {
+                    // Preserve lossless headroom during boost with soft true-peak limiter in 32-bit float
+                    filters += "alimiter=limit=0.98:attack=5:release=50:level=0"
+                }
+            }
+
+            if (filters.isEmpty()) return null
+            if (resetPts) {
+                filters.add(0, "asetpts=PTS-STARTPTS")
+            }
+            return filters.joinToString(",")
+        }
+
+        internal fun buildAudioEditCommand(
+            ffmpegBin: String,
+            inputFile: File,
+            outputFile: File,
+            edit: MediaEditConfig,
+            actualDurationMs: Long,
+            audioKbps: Int
+        ): List<String> = buildList {
+            val norm = edit.normalized(actualDurationMs)
+            val needsTrim = norm.hasTrim(actualDurationMs)
+            val clipDurMs = norm.effectiveClipDurationMs(actualDurationMs)
+                .takeIf { it > 0L }
+                ?: actualDurationMs
+
+            add(ffmpegBin)
+            add("-y")
+            if (needsTrim && norm.trimStartMs > 0L) {
+                add("-ss")
+                add(formatSec(norm.trimStartMs))
+            }
+            add("-i")
+            add(inputFile.absolutePath)
+            if (needsTrim && clipDurMs > 0L) {
+                add("-t")
+                add(formatSec(clipDurMs))
+            }
+            add("-vn")
+            add("-sn")
+            add("-dn")
+            val filterChain = buildAudioFilterChain(
+                fadeInSeconds = norm.fadeInSeconds,
+                fadeOutSeconds = norm.fadeOutSeconds,
+                volumePercent = norm.volumePercent,
+                clipDurationMs = clipDurMs,
+                resetPts = needsTrim && norm.trimStartMs > 0L
+            )
+            if (filterChain != null) {
+                add("-af")
+                add(filterChain)
+            }
+            add("-c:a")
+            add("libmp3lame")
+            add("-b:a")
+            add("${audioKbps}k")
+            add("-ar")
+            add("44100")
+            add(outputFile.absolutePath)
+        }
+
+        internal fun buildVideoTrimCopyCommand(
+            ffmpegBin: String,
+            inputFile: File,
+            outputFile: File,
+            trimStartMs: Long,
+            clipDurationMs: Long
+        ): List<String> = buildList {
+            add(ffmpegBin)
+            add("-y")
+            if (trimStartMs > 0L) {
+                add("-ss")
+                add(formatSec(trimStartMs))
+            }
+            add("-i")
+            add(inputFile.absolutePath)
+            if (clipDurationMs > 0L) {
+                add("-t")
+                add(formatSec(clipDurationMs))
+            }
+            add("-map")
+            add("0:v:0")
+            add("-map")
+            add("0:a:0?")
+            add("-c")
+            add("copy")
+            add("-avoid_negative_ts")
+            add("make_zero")
+            add("-movflags")
+            add("+faststart")
+            add(outputFile.absolutePath)
+        }
+
+        internal fun buildVideoAudioEffectsCommand(
+            ffmpegBin: String,
+            inputFile: File,
+            outputFile: File,
+            fadeInSeconds: Int,
+            fadeOutSeconds: Int,
+            volumePercent: Int,
+            clipDurationMs: Long
+        ): List<String> = buildList {
+            add(ffmpegBin)
+            add("-y")
+            add("-i")
+            add(inputFile.absolutePath)
+            add("-map")
+            add("0:v:0")
+            add("-map")
+            add("0:a:0")
+            add("-c:v")
+            add("copy")
+            val filterChain = buildAudioFilterChain(
+                fadeInSeconds = fadeInSeconds,
+                fadeOutSeconds = fadeOutSeconds,
+                volumePercent = volumePercent,
+                clipDurationMs = clipDurationMs,
+                resetPts = false
+            )
+            if (filterChain != null) {
+                add("-af")
+                add(filterChain)
+            }
+            add("-c:a")
+            add("aac")
+            add("-b:a")
+            add("256k")
+            add("-movflags")
+            add("+faststart")
+            add(outputFile.absolutePath)
+        }
+
+        internal fun extractPreviewStreams(
+            root: JSONObject,
+            entry: JSONObject?,
+            formats: JSONArray?,
+            platform: PlatformSource
+        ): PreviewStreams {
+            val baseHeaders = extractHeadersMap(entry?.optJSONObject("http_headers") ?: root.optJSONObject("http_headers"))
+                .toMutableMap()
+            val baseCookie = entry?.optString("cookies").orEmpty().ifBlank { root.optString("cookies").orEmpty() }
+            if (baseCookie.isNotBlank() && baseHeaders.keys.none { it.equals("Cookie", ignoreCase = true) }) {
+                baseHeaders["Cookie"] = baseCookie
+            }
+
+            data class Candidate(
+                val url: String,
+                val formatId: String,
+                val ext: String,
+                val vcodec: String,
+                val acodec: String,
+                val height: Int,
+                val abr: Double,
+                val tbr: Double,
+                val isProgressive: Boolean,
+                val headers: Map<String, String>
+            )
+
+            val candidates = buildList {
+                if (formats != null) {
+                    for (i in 0 until formats.length()) {
+                        val f = formats.optJSONObject(i) ?: continue
+                        if (f.optBoolean("has_drm", false)) continue
+                        val url = f.optString("url").trim()
+                        if (!url.startsWith("http://") && !url.startsWith("https://")) continue
+                        val ext = f.optNonNullString("ext", "").lowercase(Locale.US)
+                        val vcodec = f.optNonNullString("vcodec", "unknown").lowercase(Locale.US)
+                        // Skip image storyboards / thumbnails so video preview never renders a static sheet
+                        if (ext in STORYBOARD_EXTS || vcodec == "images") continue
+                        val proto = f.optNonNullString("protocol", "").lowercase(Locale.US)
+                        val isHlsOrDash = proto.contains("m3u8") || proto.contains("dash") || url.contains(".m3u8")
+                        val fmtHeaders = extractHeadersMap(f.optJSONObject("http_headers"))
+                        val merged = baseHeaders.toMutableMap().apply { putAll(fmtHeaders) }
+                        val fmtCookie = f.optString("cookies").trim()
+                        if (fmtCookie.isNotBlank() && merged.keys.none { it.equals("Cookie", ignoreCase = true) }) {
+                            merged["Cookie"] = fmtCookie
+                        }
+                        add(
+                            Candidate(
+                                url = url,
+                                formatId = f.optNonNullString("format_id", ""),
+                                ext = ext,
+                                vcodec = vcodec,
+                                acodec = f.optNonNullString("acodec", "unknown").lowercase(Locale.US),
+                                height = f.optInt("height", 0),
+                                abr = f.optDouble("abr", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                                tbr = f.optDouble("tbr", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+                                isProgressive = !isHlsOrDash,
+                                headers = merged
+                            )
+                        )
+                    }
+                }
+            }
+
+            val nonWatermarkedMuxed = candidates.filter { c ->
+                c.vcodec != "none" &&
+                    c.acodec != "none" &&
+                    !(platform == PlatformSource.TIKTOK && c.formatId.contains("download", ignoreCase = true))
+            }
+            val anyMuxed = nonWatermarkedMuxed.ifEmpty {
+                candidates.filter { it.vcodec != "none" && it.acodec != "none" }
+            }
+
+            fun Candidate.isH264(): Boolean =
+                vcodec.startsWith("avc1") || vcodec.startsWith("h264")
+
+            val progMuxed = anyMuxed.filter { it.isProgressive }
+            val chosenProgMuxed = progMuxed
+                .filter { it.ext == "mp4" && it.isH264() && it.height in 360..720 }
+                .maxByOrNull { it.height }
+                ?: progMuxed.filter { it.ext == "mp4" && it.height in 360..720 }.maxByOrNull { it.height }
+                ?: progMuxed.filter { it.ext == "mp4" && it.isH264() && it.height in 1..1080 }.maxByOrNull { it.height }
+                ?: progMuxed.filter { it.ext == "mp4" && it.height in 1..1080 }.maxByOrNull { it.height }
+                ?: progMuxed.maxByOrNull { it.tbr }
+
+            val audioOnly = candidates.filter { it.vcodec == "none" && it.acodec != "none" }
+            val progAudioOnly = audioOnly.filter { it.isProgressive }
+            val chosenAudioOnly = progAudioOnly
+                .filter { it.ext == "m4a" || it.acodec.startsWith("mp4a") }
+                .maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
+                ?: progAudioOnly.maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
+                ?: audioOnly.maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
+
+            val videoOnly = candidates.filter { it.vcodec != "none" && it.acodec == "none" }
+            val progVideoOnly = videoOnly.filter { it.isProgressive }
+            val chosenProgVideoOnly = progVideoOnly
+                .filter { it.ext == "mp4" && it.isH264() && it.height in 360..720 }
+                .maxByOrNull { it.height }
+                ?: progVideoOnly.filter { it.ext == "mp4" && it.height in 360..720 }.maxByOrNull { it.height }
+                ?: progVideoOnly.filter { it.ext == "mp4" && it.height in 1..1080 }.maxByOrNull { it.height }
+                ?: progVideoOnly.maxByOrNull { it.height }
+
+            val hlsFallbackMuxed = anyMuxed.filter { !it.isProgressive }.maxByOrNull { it.height }
+
+            val topUrl = (entry ?: root).optString("url").trim()
+                .takeIf { url ->
+                    (url.startsWith("http://") || url.startsWith("https://")) &&
+                        !url.endsWith(".jpg", ignoreCase = true) &&
+                        !url.endsWith(".png", ignoreCase = true) &&
+                        !url.endsWith(".webp", ignoreCase = true)
+                }
+
+            val (resolvedVideo, resolvedCompanionAudio) = when {
+                chosenProgMuxed != null -> chosenProgMuxed.url to null
+                chosenProgVideoOnly != null -> chosenProgVideoOnly.url to chosenAudioOnly?.url
+                hlsFallbackMuxed != null -> hlsFallbackMuxed.url to null
+                else -> topUrl to chosenAudioOnly?.url
+            }
+            val resolvedAudio = chosenAudioOnly?.url ?: resolvedVideo
+            val resolvedHeaders = chosenProgMuxed?.headers
+                ?: chosenProgVideoOnly?.headers
+                ?: hlsFallbackMuxed?.headers
+                ?: chosenAudioOnly?.headers
+                ?: baseHeaders
+
+            return PreviewStreams(
+                audioUrl = resolvedAudio,
+                videoUrl = resolvedVideo,
+                companionAudioUrl = resolvedCompanionAudio,
+                headers = resolvedHeaders
+            )
+        }
+
+        private fun extractHeadersMap(obj: JSONObject?): Map<String, String> {
+            if (obj == null) return emptyMap()
+            val map = LinkedHashMap<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val value = obj.optString(key, "").trim()
+                if (value.isNotEmpty()) {
+                    map[key] = value
+                }
+            }
+            return map
         }
     }
 }

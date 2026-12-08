@@ -1,0 +1,34 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="56"
+    android:viewportHeight="56">
+    <!-- Deep geometric open box cavity -->
+    <path
+        android:fillColor="#0B3D84"
+        android:pathData="M28.0,18.2 L41.5,25.0 L28.0,31.8 L14.5,25.0 Z" />
+    <!-- Back-left flap -->
+    <path
+        android:fillColor="#1D78F2"
+        android:pathData="M12.0,24.0 L27.0,16.5 L20.5,9.0 L5.5,16.5 Z" />
+    <!-- Back-right flap -->
+    <path
+        android:fillColor="#4A98FA"
+        android:pathData="M29.0,16.5 L44.0,24.0 L50.5,16.5 L35.5,9.0 Z" />
+    <!-- Front-left wall -->
+    <path
+        android:fillColor="#0052C2"
+        android:pathData="M12.0,28.5 L26.9,36.0 L26.9,50.0 L12.0,42.5 Z" />
+    <!-- Front-right wall -->
+    <path
+        android:fillColor="#0F6AE0"
+        android:pathData="M29.1,36.0 L44.0,28.5 L44.0,42.5 L29.1,50.0 Z" />
+    <!-- Front-left open flap -->
+    <path
+        android:fillColor="#2E87F7"
+        android:pathData="M12.0,26.0 L26.8,33.4 L20.8,41.9 L6.0,34.5 Z" />
+    <!-- Front-right open flap -->
+    <path
+        android:fillColor="#60AEFF"
+        android:pathData="M29.2,33.4 L44.0,26.0 L50.0,34.5 L35.2,41.9 Z" />
+</vector>

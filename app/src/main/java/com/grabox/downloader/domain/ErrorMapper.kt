@@ -21,7 +21,8 @@ object ErrorMapper {
                 "Siaran langsung yang masih berjalan belum dapat diunduh. Tunggu hingga siaran selesai."
             )
             "private video" in lower || "this account is private" in lower || "login required" in lower ||
-                "sign in to confirm your age" in lower || "members-only" in lower -> MappedError(
+                "sign in to confirm your age" in lower || "members-only" in lower ||
+                "only available for registered users" in lower || "use --cookies" in lower -> MappedError(
                 GrabOxErrorCode.ERR_MEDIA_PRIVATE,
                 "Video ini bersifat privat atau memerlukan izin akun sehingga tidak dapat diunduh."
             )
@@ -29,12 +30,14 @@ object ErrorMapper {
                 GrabOxErrorCode.ERR_RATE_LIMIT,
                 "Platform sumber membatasi permintaan sementara waktu. Coba lagi beberapa menit lagi."
             )
-            "no video formats found" in lower || "there is no video in this post" in lower -> MappedError(
+            "no video formats found" in lower || "there is no video in this post" in lower ||
+                "no video could be found" in lower -> MappedError(
                 GrabOxErrorCode.ERR_IG_IMAGE_ONLY,
-                "Postingan ini hanya berisi gambar dan tidak memiliki aliran video atau audio."
+                "Postingan ini tidak memiliki aliran video atau audio yang dapat diunduh."
             )
             "video unavailable" in lower || "404" in lower || "not found" in lower ||
-                "has been removed" in lower || "not available in your country" in lower -> MappedError(
+                "has been removed" in lower || "not available in your country" in lower ||
+                "cannot parse data" in lower -> MappedError(
                 GrabOxErrorCode.ERR_MEDIA_UNAVAILABLE,
                 "Video tidak ditemukan, sudah dihapus, atau dibatasi di wilayah Anda."
             )

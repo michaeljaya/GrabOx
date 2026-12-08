@@ -1,13 +1,18 @@
 package com.grabox.downloader.data
 
+import com.grabox.downloader.domain.MediaEditConfig
 import com.grabox.downloader.domain.MediaPreview
+import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.PlatformSource
 import com.grabox.downloader.domain.VideoQualityOption
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.File
 
 class YoutubeDlMediaEngineTest {
 
@@ -334,5 +339,168 @@ class YoutubeDlMediaEngineTest {
                 coroutineContext = activeCtx
             )
         )
+    }
+
+    @Test
+    fun `builds audio filter chain with fade in, fade out, boost, and soft limiter`() {
+        assertNull(
+            YoutubeDlMediaEngine.buildAudioFilterChain(
+                fadeInSeconds = 0,
+                fadeOutSeconds = 0,
+                volumePercent = 100,
+                clipDurationMs = 30_000L
+            )
+        )
+
+        val chain = YoutubeDlMediaEngine.buildAudioFilterChain(
+            fadeInSeconds = 2,
+            fadeOutSeconds = 3,
+            volumePercent = 175,
+            clipDurationMs = 20_000L,
+            resetPts = true
+        )
+        assertNotNull(chain)
+        assertTrue(chain!!.startsWith("asetpts=PTS-STARTPTS,"))
+        assertTrue(chain.contains("afade=t=in:st=0:d=2.000"))
+        assertTrue(chain.contains("afade=t=out:st=17.000:d=3.000"))
+        assertTrue(chain.contains("volume=1.75"))
+        assertTrue(chain.contains("alimiter=limit=0.98:attack=5:release=50:level=0"))
+
+        val attenuate = YoutubeDlMediaEngine.buildAudioFilterChain(
+            fadeInSeconds = 0,
+            fadeOutSeconds = 0,
+            volumePercent = 60,
+            clipDurationMs = 15_000L
+        )
+        assertEquals("volume=0.60", attenuate)
+
+        val muted = YoutubeDlMediaEngine.buildAudioFilterChain(
+            fadeInSeconds = 0,
+            fadeOutSeconds = 0,
+            volumePercent = 0,
+            clipDurationMs = 15_000L
+        )
+        assertEquals("volume=0", muted)
+    }
+
+    @Test
+    fun `builds single-pass mp3 and two-stage mp4 edit commands with expected flags`() {
+        val rawIn = File("in.webm")
+        val mp3Out = File("out.mp3")
+        val edit = MediaEditConfig(
+            targetFormat = OutputFormat.MP3,
+            trimStartMs = 5_000L,
+            trimEndMs = 25_000L,
+            fadeInSeconds = 2,
+            fadeOutSeconds = 3,
+            volumePercent = 150,
+            isApplied = true
+        )
+        val mp3Cmd = YoutubeDlMediaEngine.buildAudioEditCommand(
+            ffmpegBin = "/lib/libffmpeg.so",
+            inputFile = rawIn,
+            outputFile = mp3Out,
+            edit = edit,
+            actualDurationMs = 60_000L,
+            audioKbps = 320
+        )
+        assertTrue(mp3Cmd.contains("-ss"))
+        assertTrue(mp3Cmd.contains("5.000"))
+        assertTrue(mp3Cmd.contains("-t"))
+        assertTrue(mp3Cmd.contains("20.000"))
+        assertTrue(mp3Cmd.contains("libmp3lame"))
+        assertTrue(mp3Cmd.contains("320k"))
+        assertTrue(mp3Cmd.contains("44100"))
+        assertTrue(mp3Cmd.any { it.contains("afade=t=in:st=0:d=2.000") })
+        assertTrue(mp3Cmd.any { it.contains("afade=t=out:st=17.000:d=3.000") })
+        assertTrue(mp3Cmd.any { it.contains("alimiter=limit=0.98") })
+
+        val mp4In = File("in.mp4")
+        val mp4Trim = File("trim.mp4")
+        val trimCmd = YoutubeDlMediaEngine.buildVideoTrimCopyCommand(
+            ffmpegBin = "/lib/libffmpeg.so",
+            inputFile = mp4In,
+            outputFile = mp4Trim,
+            trimStartMs = 12_000L,
+            clipDurationMs = 18_000L
+        )
+        assertTrue(trimCmd.contains("-c"))
+        assertTrue(trimCmd.contains("copy"))
+        assertTrue(trimCmd.contains("make_zero"))
+        assertTrue(trimCmd.contains("+faststart"))
+
+        val fxCmd = YoutubeDlMediaEngine.buildVideoAudioEffectsCommand(
+            ffmpegBin = "/lib/libffmpeg.so",
+            inputFile = mp4Trim,
+            outputFile = File("fx.mp4"),
+            fadeInSeconds = 1,
+            fadeOutSeconds = 2,
+            volumePercent = 200,
+            clipDurationMs = 18_000L
+        )
+        assertTrue(fxCmd.contains("-c:v"))
+        assertTrue(fxCmd.contains("copy"))
+        assertTrue(fxCmd.contains("aac"))
+        assertTrue(fxCmd.contains("256k"))
+        assertTrue(fxCmd.any { it.contains("volume=2.00") && it.contains("alimiter") })
+    }
+
+    @Test
+    fun `parses ffmpeg stderr duration string accurately`() {
+        val sample = "  Duration: 00:03:27.45, start: 0.000000, bitrate: 129 kb/s"
+        assertEquals(207_450L, YoutubeDlMediaEngine.parseFfmpegDurationMs(sample))
+        assertEquals(0L, YoutubeDlMediaEngine.parseFfmpegDurationMs("No duration"))
+    }
+
+    @Test
+    fun `builds mp4 cover art attachment command preserving video and audio streams`() {
+        val mp4CoverCmd = YoutubeDlMediaEngine.buildMp4MetadataAndCoverCommand(
+            ffmpegBin = "/lib/libffmpeg.so",
+            inputVideo = File("in.mp4"),
+            coverImage = File("custom.jpg"),
+            title = "My Clip",
+            artist = "Creator",
+            outputFile = File("out.mp4")
+        )
+        assertTrue(mp4CoverCmd.contains("0:v:0"))
+        assertTrue(mp4CoverCmd.contains("0:a:0?"))
+        assertTrue(mp4CoverCmd.contains("1:0"))
+        assertTrue(mp4CoverCmd.contains("attached_pic"))
+        assertTrue(mp4CoverCmd.contains("+faststart"))
+        assertTrue(mp4CoverCmd.contains("title=My Clip"))
+    }
+
+    @Test
+    fun `preserves facebook unmeasured height progressive formats and filters storyboards`() {
+        val rawFormats = listOf(
+            YoutubeDlMediaEngine.RawFormatInfo(
+                formatId = "sb0",
+                ext = "mhtml",
+                vcodec = "none",
+                acodec = "none",
+                height = 124,
+                fps = 0
+            ),
+            YoutubeDlMediaEngine.RawFormatInfo(
+                formatId = "hd",
+                ext = "mp4",
+                vcodec = "unknown",
+                acodec = "unknown",
+                height = 0,
+                fps = 0
+            ),
+            YoutubeDlMediaEngine.RawFormatInfo(
+                formatId = "sd",
+                ext = "mp4",
+                vcodec = "unknown",
+                acodec = "unknown",
+                height = 0,
+                fps = 0
+            )
+        )
+        val qualities = YoutubeDlMediaEngine.buildVideoQualitiesFromFormats(rawFormats, PlatformSource.FACEBOOK)
+        assertEquals(2, qualities.size)
+        assertEquals("HD", qualities[0].label)
+        assertEquals("SD", qualities[1].label)
     }
 }

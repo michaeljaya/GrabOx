@@ -99,6 +99,10 @@ class UrlValidatorTest {
             "file:///data/local/tmp/test.mp4",
             "javascript:alert(1)",
             "https://www.youtube.com/@SomeCreator",
+            "https://x.com/NASA",
+            "https://www.twitch.tv/riotgames",
+            "https://www.bilibili.com/video/BV13x41117TL",
+            "https://b23.tv/abc123",
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ && rm -rf /"
         )
 
@@ -106,5 +110,37 @@ class UrlValidatorTest {
             val res = UrlValidator.validateAndNormalize(bad)
             assertTrue("Expected invalid for $bad", res is UrlValidationResult.Invalid)
         }
+    }
+
+    @Test
+    fun `accepts x, facebook, pinterest, dailymotion, and twitch canonical and share urls`() {
+        assertEquals(
+            UrlValidationResult.Valid("https://x.com/NASA/status/1821249160582848981", PlatformSource.X),
+            UrlValidator.validateAndNormalize("https://twitter.com/NASA/status/1821249160582848981?s=20&t=xyz")
+        )
+        assertEquals(
+            UrlValidationResult.Valid("https://www.facebook.com/reel/274175099429670", PlatformSource.FACEBOOK),
+            UrlValidator.validateAndNormalize("https://m.facebook.com/reel/274175099429670/?mibextid=abc")
+        )
+        assertEquals(
+            UrlValidationResult.Valid("https://fb.watch/abc123XYZ/", PlatformSource.FACEBOOK),
+            UrlValidator.validateAndNormalize("https://fb.watch/abc123XYZ/?mibextid=123")
+        )
+        assertEquals(
+            UrlValidationResult.Valid("https://www.pinterest.com/pin/664281013778109217/", PlatformSource.PINTEREST),
+            UrlValidator.validateAndNormalize("https://id.pinterest.com/pin/cool-origami--664281013778109217/?utm_source=test")
+        )
+        assertEquals(
+            UrlValidationResult.Valid("https://www.dailymotion.com/video/x5kesuj", PlatformSource.DAILYMOTION),
+            UrlValidator.validateAndNormalize("https://dai.ly/x5kesuj")
+        )
+        assertEquals(
+            UrlValidationResult.Valid("https://clips.twitch.tv/FaintLightGullWholeWheat", PlatformSource.TWITCH),
+            UrlValidator.validateAndNormalize("https://clips.twitch.tv/FaintLightGullWholeWheat?tt_medium=clips_api")
+        )
+        assertEquals(
+            UrlValidationResult.Valid("https://www.twitch.tv/videos/6528877", PlatformSource.TWITCH),
+            UrlValidator.validateAndNormalize("https://www.twitch.tv/riotgames/v/6528877?t=5m10s")
+        )
     }
 }

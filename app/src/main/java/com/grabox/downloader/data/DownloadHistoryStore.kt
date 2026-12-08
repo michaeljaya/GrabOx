@@ -5,11 +5,13 @@ import com.grabox.downloader.domain.AudioBitrate
 import com.grabox.downloader.domain.DownloadJob
 import com.grabox.downloader.domain.GrabOxErrorCode
 import com.grabox.downloader.domain.JobStatus
+import com.grabox.downloader.domain.MediaEditConfig
 import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.PlatformSource
 import com.grabox.downloader.domain.VideoQualityOption
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 class DownloadHistoryStore(context: Context) {
 
@@ -57,6 +59,19 @@ class DownloadHistoryStore(context: Context) {
                         )
                     } else null
 
+                    val editApplied = obj.optBoolean("editApplied", false)
+                    val editConfig = if (editApplied) {
+                        MediaEditConfig(
+                            targetFormat = format,
+                            trimStartMs = obj.optLong("editTrimStartMs", 0L),
+                            trimEndMs = obj.optLong("editTrimEndMs", 0L),
+                            fadeInSeconds = obj.optDouble("editFadeInSec", 0.0).roundToInt().coerceAtLeast(0),
+                            fadeOutSeconds = obj.optDouble("editFadeOutSec", 0.0).roundToInt().coerceAtLeast(0),
+                            volumePercent = obj.optInt("editVolumePercent", 100),
+                            isApplied = true
+                        )
+                    } else null
+
                     add(
                         DownloadJob(
                             id = obj.getString("id"),
@@ -69,6 +84,8 @@ class DownloadHistoryStore(context: Context) {
                             qualityLabel = obj.getString("qualityLabel"),
                             audioBitrate = audioBitrate,
                             videoQuality = videoQuality,
+                            editConfig = editConfig,
+                            customThumbnailUriString = obj.optString("customThumbnailUriString").takeIf { it.isNotBlank() },
                             playlistIndex = obj.optInt("playlistIndex", -1).takeIf { it > 0 },
                             status = status,
                             progressPercent = if (status == JobStatus.COMPLETED) 100f else 0f,
@@ -108,6 +125,13 @@ class DownloadHistoryStore(context: Context) {
                 put("videoHeight", job.videoQuality?.height ?: 0)
                 put("videoEstimatedBytes", job.videoQuality?.estimatedBytes ?: -1L)
                 put("videoHasNativeH264", job.videoQuality?.hasNativeH264 ?: true)
+                put("editApplied", job.editConfig?.isApplied == true)
+                put("editTrimStartMs", job.editConfig?.trimStartMs ?: 0L)
+                put("editTrimEndMs", job.editConfig?.trimEndMs ?: 0L)
+                put("editFadeInSec", job.editConfig?.fadeInSeconds ?: 0)
+                put("editFadeOutSec", job.editConfig?.fadeOutSeconds ?: 0)
+                put("editVolumePercent", job.editConfig?.volumePercent ?: 100)
+                put("customThumbnailUriString", job.customThumbnailUriString ?: "")
                 put("playlistIndex", job.playlistIndex ?: -1)
                 put("status", job.status.name)
                 put("statusDetail", job.statusDetail)

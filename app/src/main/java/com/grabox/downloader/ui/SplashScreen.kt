@@ -6,9 +6,13 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -18,8 +22,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.grabox.downloader.R
 import com.grabox.downloader.ui.theme.LocalGrabOxColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -73,21 +80,31 @@ fun GrabOxSplashOverlay(
             .background(colors.background),
         contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = "GrabOx",
-            style = MaterialTheme.typography.headlineSmall.copy(
-                fontSize = 38.sp,
-                lineHeight = 44.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = (-0.5).sp
-            ),
-            color = colors.accentPrimary,
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.graphicsLayer {
                 scaleX = titleScale.value
                 scaleY = titleScale.value
                 alpha = titleAlpha.value
                 translationY = titleOffsetY.value
             }
-        )
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.ic_box_logo),
+                contentDescription = "Logo GrabOx",
+                modifier = Modifier.size(64.dp)
+            )
+            Text(
+                text = "GrabOx",
+                style = MaterialTheme.typography.headlineSmall.copy(
+                    fontSize = 36.sp,
+                    lineHeight = 42.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-0.5).sp
+                ),
+                color = colors.accentPrimary
+            )
+        }
     }
 }

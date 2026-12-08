@@ -4,27 +4,32 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Centered rounded blue frame within the 66dp adaptive safe zone -->
+    <!-- Interior recessed depth centered at (54, 54) -->
     <path
-        android:fillColor="#0D192D"
-        android:strokeColor="#4DA3FF"
-        android:strokeWidth="4.2"
-        android:strokeLineJoin="round"
-        android:pathData="M41.0,29.0 L67.0,29.0 A13.0,13.0 0 0 1 80.0,42.0 L80.0,66.0 A13.0,13.0 0 0 1 67.0,79.0 L41.0,79.0 A13.0,13.0 0 0 1 28.0,66.0 L28.0,42.0 A13.0,13.0 0 0 1 41.0,29.0 Z" />
-    <!-- Centered bold letter G -->
+        android:fillColor="#0B3D84"
+        android:pathData="M54.0,44.2 L67.5,51.0 L54.0,57.8 L40.5,51.0 Z" />
+    <!-- Back-left isometric flap -->
     <path
-        android:fillColor="#00000000"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="4.0"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:pathData="M49.2,48.2 C47.8,46.1 45.9,45.2 43.8,45.2 C40.1,45.2 38.0,49.0 38.0,54.0 C38.0,59.0 40.2,62.8 44.1,62.8 C47.7,62.8 49.8,59.9 49.8,55.6 L44.8,55.6" />
-    <!-- Centered bold letter O -->
+        android:fillColor="#1D78F2"
+        android:pathData="M38.0,50.0 L53.0,42.5 L46.5,35.0 L31.5,42.5 Z" />
+    <!-- Back-right isometric flap -->
     <path
-        android:fillColor="#00000000"
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="4.0"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:pathData="M63.8,45.2 C67.5,45.2 70.0,49.0 70.0,54.0 C70.0,59.0 67.5,62.8 63.8,62.8 C60.1,62.8 57.6,59.0 57.6,54.0 C57.6,49.0 60.1,45.2 63.8,45.2 Z" />
+        android:fillColor="#4A98FA"
+        android:pathData="M55.0,42.5 L70.0,50.0 L76.5,42.5 L61.5,35.0 Z" />
+    <!-- Lower-left box body wall -->
+    <path
+        android:fillColor="#0052C2"
+        android:pathData="M38.0,54.5 L52.9,62.0 L52.9,76.0 L38.0,68.5 Z" />
+    <!-- Lower-right box body wall -->
+    <path
+        android:fillColor="#0F6AE0"
+        android:pathData="M55.1,62.0 L70.0,54.5 L70.0,68.5 L55.1,76.0 Z" />
+    <!-- Front-left open flap -->
+    <path
+        android:fillColor="#2E87F7"
+        android:pathData="M38.0,52.0 L52.8,59.4 L46.8,67.9 L32.0,60.5 Z" />
+    <!-- Front-right open flap -->
+    <path
+        android:fillColor="#60AEFF"
+        android:pathData="M55.2,59.4 L70.0,52.0 L76.0,60.5 L61.2,67.9 Z" />
 </vector>

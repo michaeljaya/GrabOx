@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
+import androidx.core.content.FileProvider
 import com.grabox.downloader.domain.OutputFormat
 import java.io.File
 import java.io.IOException
@@ -23,10 +24,13 @@ object MediaStoreSaver {
     private const val MIN_SAFETY_BUFFER_BYTES = 50L * 1024L * 1024L
 
     fun hasMinimumFreeSpace(context: Context, estimatedBytes: Long?): Boolean {
-        val stat = StatFs(context.cacheDir.absolutePath)
-        val available = stat.availableBytes
         val needed = (estimatedBytes ?: 0L) + MIN_SAFETY_BUFFER_BYTES
-        return available >= needed
+        val cacheAvailable = runCatching { StatFs(context.cacheDir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
+        val extAvailable = runCatching {
+            val extDir = Environment.getExternalStorageDirectory()
+            if (extDir != null && extDir.exists()) StatFs(extDir.absolutePath).availableBytes else cacheAvailable
+        }.getOrDefault(cacheAvailable)
+        return minOf(cacheAvailable, extAvailable) >= needed
     }
 
     fun saveToDeviceMedia(
@@ -164,8 +168,12 @@ object MediaStoreSaver {
             null
         )
 
+        val safeContentUri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", destination)
+        }.getOrElse { Uri.fromFile(destination) }
+
         return SavedMediaResult(
-            contentUri = Uri.fromFile(destination),
+            contentUri = safeContentUri,
             displayLocation = "$baseDirType/GrabOx/${destination.name}",
             fileSizeBytes = destination.length()
         )

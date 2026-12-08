@@ -13,3 +13,7 @@
 -dontwarn com.fasterxml.jackson.**
 -dontwarn org.apache.commons.io.**
 -dontwarn org.apache.commons.compress.**
+
+# Keep Media3 ExoPlayer reflection & player view hooks
+-keep class androidx.media3.** { *; }
+-dontwarn androidx.media3.**

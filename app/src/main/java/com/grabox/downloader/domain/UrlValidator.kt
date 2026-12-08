@@ -18,6 +18,9 @@ sealed interface UrlValidationResult {
 
 object UrlValidator {
 
+    const val SUPPORTED_PLATFORMS_SUMMARY =
+        "YouTube, Instagram, TikTok, X, Facebook, Pinterest, Dailymotion, dan Twitch"
+
     private val youtubeHosts = setOf(
         "youtube.com",
         "www.youtube.com",
@@ -47,16 +50,95 @@ object UrlValidator {
         "vt.tiktok.com"
     )
 
+    private val xHosts = setOf(
+        "x.com",
+        "www.x.com",
+        "mobile.x.com",
+        "m.x.com",
+        "twitter.com",
+        "www.twitter.com",
+        "mobile.twitter.com",
+        "m.twitter.com"
+    )
+
+    private val facebookHosts = setOf(
+        "facebook.com",
+        "www.facebook.com",
+        "m.facebook.com",
+        "web.facebook.com",
+        "mbasic.facebook.com",
+        "touch.facebook.com"
+    )
+
+    private val facebookShortHosts = setOf(
+        "fb.watch",
+        "www.fb.watch"
+    )
+
+    private val pinterestShortHosts = setOf(
+        "pin.it",
+        "www.pin.it"
+    )
+
+    private val pinterestHostRegex = Regex(
+        """^(?:[a-z]{2,3}\.)?pinterest\.(?:com|ca|de|fr|jp|es|it|ph|ru|se|ch|at|nz|cl|ie|pt|dk|nl|be|in|mx|com\.au|co\.uk|co\.kr|co\.id)$"""
+    )
+
+    private val dailymotionHosts = setOf(
+        "dailymotion.com",
+        "www.dailymotion.com",
+        "m.dailymotion.com",
+        "touch.dailymotion.com",
+        "geo.dailymotion.com"
+    )
+
+    private val dailymotionShortHosts = setOf(
+        "dai.ly",
+        "www.dai.ly"
+    )
+
+    private val twitchHosts = setOf(
+        "twitch.tv",
+        "www.twitch.tv",
+        "m.twitch.tv",
+        "go.twitch.tv"
+    )
+
+    private val twitchClipHosts = setOf(
+        "clips.twitch.tv"
+    )
+
     private val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
-    private val safeIdRegex = Regex("""^[A-Za-z0-9_-]{5,64}$""")
+    private val safeIdRegex = Regex("""^[A-Za-z0-9_-]{3,80}$""")
+    private val digitsOnlyRegex = Regex("""^\d{4,32}$""")
+    private val xHandleRegex = Regex("""^[A-Za-z0-9_]{1,32}$""")
     private val tiktokHandleRegex = Regex("""^@[A-Za-z0-9._-]{1,64}$""")
+    private val dailymotionIdRegex = Regex("""^[kx][A-Za-z0-9]{4,16}$""")
+
+    fun isAllowlistedHost(host: String): Boolean {
+        val normalized = host.lowercase().trimEnd('.')
+        return normalized in youtubeHosts ||
+            normalized in youtuBeHosts ||
+            normalized in instagramHosts ||
+            normalized in tiktokHosts ||
+            normalized in tiktokShortHosts ||
+            normalized in xHosts ||
+            normalized in facebookHosts ||
+            normalized in facebookShortHosts ||
+            normalized in pinterestShortHosts ||
+            pinterestHostRegex.matches(normalized) ||
+            normalized in dailymotionHosts ||
+            normalized in dailymotionShortHosts ||
+            normalized in twitchHosts ||
+            normalized in twitchClipHosts
+    }
 
     fun validateAndNormalize(rawInput: String): UrlValidationResult {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) {
             return UrlValidationResult.Invalid(
                 GrabOxErrorCode.ERR_URL_INVALID,
-                "Masukkan tautan YouTube, Instagram, atau TikTok terlebih dahulu."
+                "Masukkan tautan yang valid dari $SUPPORTED_PLATFORMS_SUMMARY."
             )
         }
 
@@ -77,7 +159,7 @@ object UrlValidator {
         if (scheme != "https") {
             return UrlValidationResult.Invalid(
                 GrabOxErrorCode.ERR_URL_INVALID,
-                "Hanya tautan HTTPS dari YouTube, Instagram, atau TikTok yang diizinkan."
+                "Gunakan tautan resmi yang diawali https:// dari $SUPPORTED_PLATFORMS_SUMMARY."
             )
         }
 
@@ -102,6 +184,15 @@ object UrlValidator {
             host in instagramHosts -> validateInstagram(pathSegments)
             host in tiktokShortHosts -> validateTikTokShort(host, pathSegments)
             host in tiktokHosts -> validateTikTok(pathSegments)
+            host in xHosts -> validateX(pathSegments)
+            host in facebookShortHosts -> validateFacebookShort(pathSegments)
+            host in facebookHosts -> validateFacebook(pathSegments, uri.rawQuery)
+            host in pinterestShortHosts -> validatePinterestShort(pathSegments)
+            pinterestHostRegex.matches(host) -> validatePinterest(pathSegments)
+            host in dailymotionShortHosts -> validateDailymotionShort(pathSegments)
+            host in dailymotionHosts -> validateDailymotion(pathSegments, uri.rawQuery)
+            host in twitchClipHosts -> validateTwitchClipHost(pathSegments, uri.rawQuery)
+            host in twitchHosts -> validateTwitch(pathSegments)
             else -> invalidUrl()
         }
     }
@@ -203,9 +294,240 @@ object UrlValidator {
         }
     }
 
+    private fun validateX(segments: List<String>): UrlValidationResult {
+        val first = segments.firstOrNull() ?: return invalidXPath()
+        val firstLower = first.lowercase()
+        val canonical = when {
+            firstLower == "i" && segments.size >= 3 &&
+                segments[1].lowercase() == "status" &&
+                digitsOnlyRegex.matches(segments[2]) -> {
+                "https://x.com/i/status/${segments[2]}"
+            }
+            firstLower == "i" && segments.size >= 4 &&
+                segments[1].lowercase() == "web" &&
+                segments[2].lowercase() == "status" &&
+                digitsOnlyRegex.matches(segments[3]) -> {
+                "https://x.com/i/status/${segments[3]}"
+            }
+            firstLower == "i" && segments.size >= 4 &&
+                segments[1].lowercase() == "videos" &&
+                segments[2].lowercase() == "tweet" &&
+                digitsOnlyRegex.matches(segments[3]) -> {
+                "https://x.com/i/videos/tweet/${segments[3]}"
+            }
+            firstLower == "i" && segments.size >= 3 &&
+                segments[1].lowercase() in setOf("videos", "spaces", "broadcasts") &&
+                safeIdRegex.matches(segments[2]) -> {
+                "https://x.com/i/${segments[1].lowercase()}/${segments[2]}"
+            }
+            firstLower == "statuses" && segments.size >= 2 &&
+                digitsOnlyRegex.matches(segments[1]) -> {
+                "https://x.com/i/status/${segments[1]}"
+            }
+            xHandleRegex.matches(first) &&
+                segments.size >= 3 &&
+                segments[1].lowercase() in setOf("status", "statuses") &&
+                digitsOnlyRegex.matches(segments[2]) -> {
+                val videoSuffix = if (segments.size >= 5 &&
+                    segments[3].lowercase() == "video" &&
+                    segments[4].all { it.isDigit() }
+                ) {
+                    "/video/${segments[4]}"
+                } else {
+                    ""
+                }
+                "https://x.com/$first/status/${segments[2]}$videoSuffix"
+            }
+            else -> return invalidXPath()
+        }
+        return UrlValidationResult.Valid(canonicalUrl = canonical, platform = PlatformSource.X)
+    }
+
+    private fun validateFacebookShort(segments: List<String>): UrlValidationResult {
+        val shortCode = segments.firstOrNull()
+        if (shortCode == null || !safeIdRegex.matches(shortCode)) {
+            return invalidUrl()
+        }
+        return UrlValidationResult.Valid(
+            canonicalUrl = "https://fb.watch/$shortCode/",
+            platform = PlatformSource.FACEBOOK
+        )
+    }
+
+    private fun validateFacebook(segments: List<String>, rawQuery: String?): UrlValidationResult {
+        val first = segments.firstOrNull()?.lowercase() ?: return invalidFacebookPath()
+        val canonical = when {
+            first == "reel" && segments.size >= 2 && safeIdRegex.matches(segments[1]) -> {
+                "https://www.facebook.com/reel/${segments[1]}"
+            }
+            first == "share" && segments.size >= 3 &&
+                segments[1].lowercase() in setOf("r", "v", "p") &&
+                safeIdRegex.matches(segments[2]) -> {
+                "https://www.facebook.com/share/${segments[1].lowercase()}/${segments[2]}"
+            }
+            first == "share" && segments.size >= 2 && safeIdRegex.matches(segments[1]) -> {
+                "https://www.facebook.com/share/${segments[1]}"
+            }
+            first == "watch" -> {
+                val vParam = parseQueryParam(rawQuery, "v")
+                if (vParam != null && safeIdRegex.matches(vParam)) {
+                    "https://www.facebook.com/watch/?v=$vParam"
+                } else {
+                    return invalidFacebookPath()
+                }
+            }
+            first == "video.php" -> {
+                val vParam = parseQueryParam(rawQuery, "v")
+                if (vParam != null && safeIdRegex.matches(vParam)) {
+                    "https://www.facebook.com/video.php?v=$vParam"
+                } else {
+                    return invalidFacebookPath()
+                }
+            }
+            first in setOf("permalink.php", "story.php") -> {
+                val storyId = parseQueryParam(rawQuery, "story_fbid")
+                val ownerId = parseQueryParam(rawQuery, "id")
+                if (storyId != null && safeIdRegex.matches(storyId)) {
+                    if (ownerId != null && safeIdRegex.matches(ownerId)) {
+                        "https://www.facebook.com/$first?story_fbid=$storyId&id=$ownerId"
+                    } else {
+                        "https://www.facebook.com/$first?story_fbid=$storyId"
+                    }
+                } else {
+                    return invalidFacebookPath()
+                }
+            }
+            segments.size >= 3 && segments[1].lowercase() == "videos" -> {
+                val vidSegment = segments.lastOrNull { safeIdRegex.matches(it) }
+                    ?.takeIf { it.all(Char::isDigit) || it.startsWith("pfbid") }
+                    ?: segments[2].takeIf { safeIdRegex.matches(it) }
+                    ?: return invalidFacebookPath()
+                "https://www.facebook.com/${segments[0]}/videos/$vidSegment/"
+            }
+            segments.size >= 3 && segments[1].lowercase() == "reel" && safeIdRegex.matches(segments[2]) -> {
+                "https://www.facebook.com/reel/${segments[2]}"
+            }
+            segments.size >= 3 && segments[1].lowercase() == "posts" && safeIdRegex.matches(segments[2]) -> {
+                "https://www.facebook.com/${segments[0]}/posts/${segments[2]}"
+            }
+            else -> return invalidFacebookPath()
+        }
+        return UrlValidationResult.Valid(canonicalUrl = canonical, platform = PlatformSource.FACEBOOK)
+    }
+
+    private fun validatePinterestShort(segments: List<String>): UrlValidationResult {
+        val code = segments.firstOrNull()
+        if (code == null || !safeIdRegex.matches(code)) {
+            return invalidUrl()
+        }
+        return UrlValidationResult.Valid(
+            canonicalUrl = "https://pin.it/$code",
+            platform = PlatformSource.PINTEREST
+        )
+    }
+
+    private fun validatePinterest(segments: List<String>): UrlValidationResult {
+        if (segments.size < 2 || segments[0].lowercase() != "pin") {
+            return UrlValidationResult.Invalid(
+                GrabOxErrorCode.ERR_URL_INVALID,
+                "Tautan Pinterest harus mengarah langsung ke pin video (/pin/...)."
+            )
+        }
+        val rawSeg = segments[1]
+        val extractedId = rawSeg.substringAfterLast("--", rawSeg)
+        if (!digitsOnlyRegex.matches(extractedId)) {
+            return invalidUrl()
+        }
+        return UrlValidationResult.Valid(
+            canonicalUrl = "https://www.pinterest.com/pin/$extractedId/",
+            platform = PlatformSource.PINTEREST
+        )
+    }
+
+    private fun validateDailymotionShort(segments: List<String>): UrlValidationResult {
+        val rawId = segments.firstOrNull()?.substringBefore('_')
+        if (rawId == null || !dailymotionIdRegex.matches(rawId)) {
+            return invalidDailymotionPath()
+        }
+        return UrlValidationResult.Valid(
+            canonicalUrl = "https://www.dailymotion.com/video/$rawId",
+            platform = PlatformSource.DAILYMOTION
+        )
+    }
+
+    private fun validateDailymotion(segments: List<String>, rawQuery: String?): UrlValidationResult {
+        val first = segments.firstOrNull()?.lowercase() ?: return invalidDailymotionPath()
+        val rawId = when {
+            first == "video" && segments.size >= 2 -> segments[1].substringBefore('_')
+            first == "embed" && segments.size >= 3 && segments[1].lowercase() == "video" ->
+                segments[2].substringBefore('_')
+            first == "player.html" -> parseQueryParam(rawQuery, "video")?.substringBefore('_')
+            else -> null
+        }
+        if (rawId == null || !dailymotionIdRegex.matches(rawId)) {
+            return invalidDailymotionPath()
+        }
+        return UrlValidationResult.Valid(
+            canonicalUrl = "https://www.dailymotion.com/video/$rawId",
+            platform = PlatformSource.DAILYMOTION
+        )
+    }
+
+    private fun validateTwitchClipHost(segments: List<String>, rawQuery: String?): UrlValidationResult {
+        val slug = when {
+            segments.firstOrNull()?.lowercase() == "embed" -> parseQueryParam(rawQuery, "clip")
+            else -> segments.lastOrNull()
+        }
+        if (slug == null || !safeIdRegex.matches(slug)) {
+            return invalidTwitchPath()
+        }
+        return UrlValidationResult.Valid(
+            canonicalUrl = "https://clips.twitch.tv/$slug",
+            platform = PlatformSource.TWITCH
+        )
+    }
+
+    private fun validateTwitch(segments: List<String>): UrlValidationResult {
+        val first = segments.firstOrNull()?.lowercase() ?: return invalidTwitchPath()
+        val canonical = when {
+            first == "videos" && segments.size >= 2 && segments[1].all(Char::isDigit) && segments[1].length >= 4 -> {
+                "https://www.twitch.tv/videos/${segments[1]}"
+            }
+            segments.size >= 3 && segments[1].lowercase() == "clip" && safeIdRegex.matches(segments[2]) -> {
+                "https://www.twitch.tv/${segments[0]}/clip/${segments[2]}"
+            }
+            segments.size >= 3 && segments[1].lowercase() in setOf("v", "video") &&
+                segments[2].all(Char::isDigit) && segments[2].length >= 4 -> {
+                "https://www.twitch.tv/videos/${segments[2]}"
+            }
+            else -> return invalidTwitchPath()
+        }
+        return UrlValidationResult.Valid(canonicalUrl = canonical, platform = PlatformSource.TWITCH)
+    }
+
     private fun invalidTikTokPath(): UrlValidationResult.Invalid = UrlValidationResult.Invalid(
         GrabOxErrorCode.ERR_URL_INVALID,
         "Tautan TikTok harus mengarah langsung ke video (bukan halaman profil)."
+    )
+
+    private fun invalidXPath(): UrlValidationResult.Invalid = UrlValidationResult.Invalid(
+        GrabOxErrorCode.ERR_URL_INVALID,
+        "Tautan X harus mengarah langsung ke postingan atau video (bukan halaman profil)."
+    )
+
+    private fun invalidFacebookPath(): UrlValidationResult.Invalid = UrlValidationResult.Invalid(
+        GrabOxErrorCode.ERR_URL_INVALID,
+        "Tautan Facebook harus mengarah langsung ke video, Reels (/reel/), atau Watch."
+    )
+
+    private fun invalidDailymotionPath(): UrlValidationResult.Invalid = UrlValidationResult.Invalid(
+        GrabOxErrorCode.ERR_URL_INVALID,
+        "Tautan Dailymotion harus berupa video (/video/...) atau dai.ly."
+    )
+
+    private fun invalidTwitchPath(): UrlValidationResult.Invalid = UrlValidationResult.Invalid(
+        GrabOxErrorCode.ERR_URL_INVALID,
+        "Tautan Twitch harus berupa klip (/clip/) atau VOD rekaman (/videos/)."
     )
 
     private fun parseQueryParam(rawQuery: String?, targetKey: String): String? {
@@ -227,6 +549,6 @@ object UrlValidator {
 
     private fun invalidUrl(): UrlValidationResult.Invalid = UrlValidationResult.Invalid(
         GrabOxErrorCode.ERR_URL_INVALID,
-        "Tautan tidak dikenali. Gunakan tautan HTTPS dari YouTube, Instagram, atau TikTok."
+        "Tautan tidak dikenali. Gunakan tautan dari $SUPPORTED_PLATFORMS_SUMMARY."
     )
 }

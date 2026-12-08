@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.grabox.downloader.MainActivity
 
 class DownloadForegroundService : Service() {
@@ -21,64 +22,69 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return START_NOT_STICKY
+        val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Memproses unduhan GrabOx"
+        val detail = intent?.getStringExtra(EXTRA_DETAIL) ?: "Sedang berjalan di perangkat"
+        val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
+        val notification = buildNotification(this, title, detail, progress)
+
+        val startedForeground = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
             }
-            else -> {
-                val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Memproses unduhan GrabOx"
-                val detail = intent?.getStringExtra(EXTRA_DETAIL) ?: "Sedang berjalan di perangkat"
-                val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
-                val notification = buildNotification(this, title, detail, progress)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
-            }
+        }.isSuccess
+
+        if (!startedForeground) {
+            stopSelf(startId)
         }
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int) {
+        stopForegroundSafely()
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopForegroundSafely()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun stopForegroundSafely() {
+        runCatching {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+    }
+
     companion object {
         private const val CHANNEL_ID = "grabox_downloads"
         private const val NOTIFICATION_ID = 4101
-        private const val ACTION_UPDATE = "com.grabox.downloader.action.UPDATE"
-        private const val ACTION_STOP = "com.grabox.downloader.action.STOP"
         private const val EXTRA_TITLE = "extra_title"
         private const val EXTRA_DETAIL = "extra_detail"
         private const val EXTRA_PROGRESS = "extra_progress"
 
         fun startOrUpdate(context: Context, title: String, detail: String, progressPercent: Int) {
             val intent = Intent(context, DownloadForegroundService::class.java).apply {
-                action = ACTION_UPDATE
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_DETAIL, detail)
                 putExtra(EXTRA_PROGRESS, progressPercent)
             }
             runCatching {
-                context.startForegroundService(intent)
+                ContextCompat.startForegroundService(context, intent)
             }
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, DownloadForegroundService::class.java).apply {
-                action = ACTION_STOP
+            runCatching {
+                context.stopService(Intent(context, DownloadForegroundService::class.java))
             }
-            runCatching { context.stopService(intent) }
         }
 
         private fun ensureChannel(context: Context) {

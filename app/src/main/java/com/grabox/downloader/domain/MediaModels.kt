@@ -1,9 +1,16 @@
 package com.grabox.downloader.domain
 
+import java.util.Locale
+
 enum class PlatformSource(val displayName: String) {
     YOUTUBE("YouTube"),
     INSTAGRAM("Instagram"),
-    TIKTOK("TikTok")
+    TIKTOK("TikTok"),
+    X("X"),
+    FACEBOOK("Facebook"),
+    PINTEREST("Pinterest"),
+    DAILYMOTION("Dailymotion"),
+    TWITCH("Twitch")
 }
 
 enum class OutputFormat(val extension: String, val mimeType: String, val label: String) {
@@ -11,16 +18,135 @@ enum class OutputFormat(val extension: String, val mimeType: String, val label: 
     MP4("mp4", "video/mp4", "Video MP4")
 }
 
+enum class PreviewSectionTab(val label: String) {
+    MP3("Audio MP3"),
+    MP4("Video MP4"),
+    EDIT("Edit")
+}
+
+data class MediaEditConfig(
+    val targetFormat: OutputFormat = OutputFormat.MP3,
+    val trimStartMs: Long = 0L,
+    val trimEndMs: Long = 0L,
+    val fadeInSeconds: Int = 0,
+    val fadeOutSeconds: Int = 0,
+    val volumePercent: Int = 100,
+    val isApplied: Boolean = false
+) {
+    fun normalized(totalDurationMs: Long): MediaEditConfig {
+        val safeTotal = totalDurationMs.coerceAtLeast(0L)
+        val boundedStart = if (safeTotal > 0L) {
+            trimStartMs.coerceIn(0L, (safeTotal - MIN_TRIM_MS).coerceAtLeast(0L))
+        } else {
+            trimStartMs.coerceAtLeast(0L)
+        }
+        val rawEnd = when {
+            safeTotal <= 0L -> trimEndMs.coerceAtLeast(boundedStart)
+            trimEndMs <= 0L -> safeTotal
+            else -> trimEndMs.coerceIn(
+                boundedStart + MIN_TRIM_MS.coerceAtMost(safeTotal),
+                safeTotal
+            )
+        }
+        val clipSec = (rawEnd - boundedStart).coerceAtLeast(0L) / 1000L
+        val maxEachFade = if (clipSec > 0L) {
+            (clipSec / 2L).toInt().coerceIn(0, MAX_FADE_SECONDS)
+        } else {
+            MAX_FADE_SECONDS
+        }
+        val clampedFadeIn = fadeInSeconds.coerceIn(0, maxEachFade)
+        val clampedFadeOut = fadeOutSeconds.coerceIn(0, maxEachFade)
+        val clampedVol = volumePercent.coerceIn(0, MAX_VOLUME_PERCENT)
+        return copy(
+            trimStartMs = boundedStart,
+            trimEndMs = rawEnd,
+            fadeInSeconds = clampedFadeIn,
+            fadeOutSeconds = clampedFadeOut,
+            volumePercent = clampedVol
+        )
+    }
+
+    fun hasTrim(totalDurationMs: Long): Boolean {
+        if (totalDurationMs <= 0L) return trimStartMs > 0L || trimEndMs > trimStartMs
+        val norm = normalized(totalDurationMs)
+        return norm.trimStartMs > 100L || (norm.trimEndMs in 1L until (totalDurationMs - 100L))
+    }
+
+    fun hasAudioEffects(): Boolean =
+        fadeInSeconds > 0 || fadeOutSeconds > 0 || volumePercent != 100
+
+    fun hasAnyEdits(totalDurationMs: Long): Boolean =
+        hasTrim(totalDurationMs) || hasAudioEffects()
+
+    fun effectiveClipDurationMs(totalDurationMs: Long): Long {
+        val norm = normalized(totalDurationMs)
+        return when {
+            norm.trimEndMs > norm.trimStartMs -> norm.trimEndMs - norm.trimStartMs
+            totalDurationMs > 0L -> totalDurationMs
+            else -> 0L
+        }
+    }
+
+    fun buildSummaryLabel(totalDurationMs: Long): String {
+        val norm = normalized(totalDurationMs)
+        val parts = buildList {
+            if (hasTrim(totalDurationMs)) {
+                add("${formatEditTimestamp(norm.trimStartMs)}-${formatEditTimestamp(norm.trimEndMs)}")
+            }
+            if (norm.fadeInSeconds > 0) {
+                add("Fade In ${formatFadeSeconds(norm.fadeInSeconds)}")
+            }
+            if (norm.fadeOutSeconds > 0) {
+                add("Fade Out ${formatFadeSeconds(norm.fadeOutSeconds)}")
+            }
+            if (norm.volumePercent != 100) {
+                add("Vol ${norm.volumePercent}%")
+            }
+        }
+        return parts.joinToString(" • ")
+    }
+
+    companion object {
+        const val MIN_TRIM_MS = 1_000L
+        const val MAX_FADE_SECONDS = 10
+        const val MAX_VOLUME_PERCENT = 200
+
+        fun defaultFor(durationSeconds: Int, targetFormat: OutputFormat = OutputFormat.MP3): MediaEditConfig {
+            val totalMs = durationSeconds.coerceAtLeast(0) * 1000L
+            return MediaEditConfig(
+                targetFormat = targetFormat,
+                trimStartMs = 0L,
+                trimEndMs = totalMs
+            )
+        }
+    }
+}
+
+fun formatEditTimestamp(ms: Long): String {
+    val safeMs = ms.coerceAtLeast(0L)
+    val totalSeconds = safeMs / 1000L
+    val tenths = (safeMs % 1000L) / 100L
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d.%d", hours, minutes, seconds, tenths)
+    } else {
+        String.format(Locale.US, "%02d:%02d.%d", minutes, seconds, tenths)
+    }
+}
+
+fun formatFadeSeconds(seconds: Int): String = "${seconds.coerceAtLeast(0)} dtk"
+
 enum class AudioBitrate(
     val kbps: Int,
-    val ffmpegArg: String,
     val label: String,
     val usageNote: String
 ) {
-    KBPS_128(128, "128k", "128 kbps", "Hemat ukuran (sekitar 0,96 MB/menit)"),
-    KBPS_192(192, "192k", "192 kbps", "Seimbang untuk musik harian (sekitar 1,44 MB/menit)"),
-    KBPS_256(256, "256k", "256 kbps", "Audio berdetail tinggi (sekitar 1,92 MB/menit)"),
-    KBPS_320(320, "320k", "320 kbps", "Bitrate MP3 maksimal (sekitar 2,40 MB/menit)")
+    KBPS_128(128, "128 kbps", "Hemat ukuran (sekitar 0,96 MB/menit)"),
+    KBPS_192(192, "192 kbps", "Seimbang untuk musik harian (sekitar 1,44 MB/menit)"),
+    KBPS_256(256, "256 kbps", "Audio berdetail tinggi (sekitar 1,92 MB/menit)"),
+    KBPS_320(320, "320 kbps", "Bitrate MP3 maksimal (sekitar 2,40 MB/menit)")
 }
 
 data class VideoQualityOption(
@@ -38,7 +164,11 @@ data class CarouselClip(
     val title: String,
     val thumbnailUrl: String?,
     val durationSeconds: Int,
-    val videoQualities: List<VideoQualityOption>
+    val videoQualities: List<VideoQualityOption>,
+    val audioPreviewUrl: String? = null,
+    val videoPreviewUrl: String? = null,
+    val companionAudioUrl: String? = null,
+    val previewHeaders: Map<String, String> = emptyMap()
 )
 
 data class MediaPreview(
@@ -51,7 +181,11 @@ data class MediaPreview(
     val videoQualities: List<VideoQualityOption>,
     val carouselClips: List<CarouselClip> = emptyList(),
     val selectedClipIndex: Int = 0,
-    val cachedInfoJsonPath: String? = null
+    val cachedInfoJsonPath: String? = null,
+    val audioPreviewUrl: String? = null,
+    val videoPreviewUrl: String? = null,
+    val companionAudioUrl: String? = null,
+    val previewHeaders: Map<String, String> = emptyMap()
 ) {
     val isCarousel: Boolean get() = carouselClips.size > 1
 }
@@ -92,6 +226,8 @@ data class DownloadJob(
     val qualityLabel: String,
     val audioBitrate: AudioBitrate? = null,
     val videoQuality: VideoQualityOption? = null,
+    val editConfig: MediaEditConfig? = null,
+    val customThumbnailUriString: String? = null,
     val playlistIndex: Int? = null,
     val cachedInfoJsonPath: String? = null,
     val status: JobStatus = JobStatus.QUEUED,

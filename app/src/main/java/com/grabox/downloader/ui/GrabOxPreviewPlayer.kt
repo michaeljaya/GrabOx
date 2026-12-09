@@ -79,7 +79,6 @@ import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.formatEditTimestamp
 import com.grabox.downloader.ui.theme.LocalGrabOxColors
 import kotlinx.coroutines.delay
-import kotlin.math.log10
 import kotlin.math.roundToInt
 
 @Stable
@@ -180,12 +179,12 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
         onDurationDiscovered: (Long) -> Unit
     ) {
         onDurationDiscoveredCallback = onDurationDiscovered
-        if (streamUrl.isNullOrBlank()) {
+        if (streamUrl.isNullOrBlank() || !streamUrl.startsWith("https://")) {
             loadedStreamKey = null
             player.stop()
             player.clearMediaItems()
             isInitialPreparing = false
-            errorMessage = "Tautan preview langsung belum tersedia untuk media ini. Gunakan kontrol editor manual di bawah."
+            errorMessage = "Tautan preview aman (HTTPS) belum tersedia untuk media ini. Gunakan kontrol editor manual di bawah."
             return
         }
 
@@ -199,16 +198,22 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
         isInitialPreparing = true
         hasRenderedFirstFrame = false
 
-        val userAgent = headers.entries
+        val cleanHeaderPairs = headers.entries.mapNotNull { (k, v) ->
+            val ck = k.replace(Regex("""[\r\n\u0000-\u001F]"""), "").trim()
+            val cv = v.replace(Regex("""[\r\n\u0000-\u001F]"""), "").trim()
+            if (ck.isNotEmpty() && cv.isNotEmpty()) ck to cv else null
+        }.toMap()
+
+        val userAgent = cleanHeaderPairs.entries
             .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
             ?.value
             ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36"
 
-        val filteredHeaders = headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+        val filteredHeaders = cleanHeaderPairs.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(userAgent)
             .setDefaultRequestProperties(filteredHeaders)
-            .setAllowCrossProtocolRedirects(true)
+            .setAllowCrossProtocolRedirects(false)
             .setConnectTimeoutMs(12_000)
             .setReadTimeoutMs(15_000)
 
@@ -216,6 +221,7 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
         val primarySource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(streamUrl))
         val finalSource = if (mode == OutputFormat.MP4 &&
             !companionAudioUrl.isNullOrBlank() &&
+            companionAudioUrl.startsWith("https://") &&
             companionAudioUrl != streamUrl
         ) {
             val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(companionAudioUrl))
@@ -347,8 +353,8 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
             setEnhancerGainMb(0, false)
         } else {
             player.volume = envelope.coerceIn(0f, 1f)
-            val gainRatio = clampedVol / 100.0
-            val millibels = (2000.0 * log10(gainRatio)).roundToInt().coerceIn(0, 1200)
+            val gainDb = MediaEditConfig.boostDbForPercent(clampedVol)
+            val millibels = (gainDb * 100.0).roundToInt().coerceIn(0, 1200)
             setEnhancerGainMb(millibels, true)
         }
     }

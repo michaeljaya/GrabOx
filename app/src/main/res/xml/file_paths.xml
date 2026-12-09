@@ -1,9 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <external-path
-        name="grabox_external_media"
-        path="." />
+        name="grabox_external_music"
+        path="Music/GrabOx/" />
+    <external-path
+        name="grabox_external_movies"
+        path="Movies/GrabOx/" />
     <cache-path
         name="grabox_cache"
-        path="." />
+        path="grabox_work/" />
 </paths>

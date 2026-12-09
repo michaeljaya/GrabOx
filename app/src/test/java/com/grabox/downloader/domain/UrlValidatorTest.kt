@@ -123,6 +123,17 @@ class UrlValidatorTest {
             UrlValidator.validateAndNormalize("https://m.facebook.com/reel/274175099429670/?mibextid=abc")
         )
         assertEquals(
+            UrlValidationResult.Valid("https://www.facebook.com/watch/?v=10153231379946729", PlatformSource.FACEBOOK),
+            UrlValidator.validateAndNormalize("https://fb.com/videos/10153231379946729/?mibextid=r")
+        )
+        assertEquals(
+            UrlValidationResult.Valid(
+                "https://www.facebook.com/groups/graboxdemo/permalink/9988776655",
+                PlatformSource.FACEBOOK
+            ),
+            UrlValidator.validateAndNormalize("https://web.facebook.com/groups/graboxdemo/permalink/9988776655/?mibextid=abc")
+        )
+        assertEquals(
             UrlValidationResult.Valid("https://fb.watch/abc123XYZ/", PlatformSource.FACEBOOK),
             UrlValidator.validateAndNormalize("https://fb.watch/abc123XYZ/?mibextid=123")
         )

@@ -67,7 +67,9 @@ object UrlValidator {
         "m.facebook.com",
         "web.facebook.com",
         "mbasic.facebook.com",
-        "touch.facebook.com"
+        "touch.facebook.com",
+        "fb.com",
+        "www.fb.com"
     )
 
     private val facebookShortHosts = setOf(
@@ -396,6 +398,14 @@ object UrlValidator {
                 } else {
                     return invalidFacebookPath()
                 }
+            }
+            first == "videos" && segments.size >= 2 && safeIdRegex.matches(segments.last()) -> {
+                "https://www.facebook.com/watch/?v=${segments.last()}"
+            }
+            first == "groups" && segments.size >= 4 &&
+                segments[2].lowercase() in setOf("posts", "permalink", "videos") &&
+                safeIdRegex.matches(segments[3]) -> {
+                "https://www.facebook.com/groups/${segments[1]}/${segments[2].lowercase()}/${segments[3]}"
             }
             segments.size >= 3 && segments[1].lowercase() == "videos" -> {
                 val vidSegment = segments.lastOrNull { safeIdRegex.matches(it) }

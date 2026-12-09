@@ -77,6 +77,11 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
@@ -94,15 +99,13 @@ import coil.compose.AsyncImage
 import com.grabox.downloader.R
 import com.grabox.downloader.domain.MediaEditConfig
 import com.grabox.downloader.domain.OutputFormat
+import com.grabox.downloader.domain.WaveformState
 import com.grabox.downloader.domain.formatEditTimestamp
 import com.grabox.downloader.domain.formatFadeSeconds
 import com.grabox.downloader.ui.theme.LocalGrabOxColors
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.absoluteValue
-import kotlin.math.log10
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
 @Composable
 fun EditSectionPanel(
@@ -111,7 +114,7 @@ fun EditSectionPanel(
     totalDurationMs: Long,
     currentPositionProvider: () -> Long,
     isPlaying: Boolean,
-    seedKey: String,
+    waveformState: WaveformState,
     activeThumbnailModel: Any?,
     hasCustomThumbnail: Boolean,
     onSelectTargetFormat: (OutputFormat) -> Unit,
@@ -270,7 +273,7 @@ fun EditSectionPanel(
                                 if (totalDurationMs > 0L) {
                                     InteractiveMediaTrimmerBar(
                                         isAudioWaveform = mode == OutputFormat.MP3,
-                                        seedKey = seedKey,
+                                        waveformState = waveformState,
                                         totalDurationMs = totalDurationMs,
                                         trimStartMs = norm.trimStartMs,
                                         trimEndMs = norm.trimEndMs,
@@ -278,6 +281,13 @@ fun EditSectionPanel(
                                         onUpdateTrimRange = onUpdateTrimRange,
                                         onSeekTo = onSeekTo
                                     )
+                                    if (waveformState is WaveformState.Ready && !waveformState.hasAudio) {
+                                        Text(
+                                            text = "Media ini tidak memiliki trek audio.",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                            color = colors.textSecondary
+                                        )
+                                    }
 
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -446,7 +456,7 @@ fun EditSectionPanel(
                                     val volLabel = when {
                                         norm.volumePercent == 0 -> "Bisu (0%)"
                                         norm.volumePercent > 100 -> {
-                                            val db = 20.0 * log10(norm.volumePercent / 100.0)
+                                            val db = MediaEditConfig.boostDbForPercent(norm.volumePercent)
                                             String.format(Locale.US, "%d%% (+%.1f dB)", norm.volumePercent, db)
                                         }
                                         else -> "${norm.volumePercent}%"
@@ -1013,7 +1023,7 @@ private fun EditTargetCapsuleTab(
 @Composable
 private fun InteractiveMediaTrimmerBar(
     isAudioWaveform: Boolean,
-    seedKey: String,
+    waveformState: WaveformState,
     totalDurationMs: Long,
     trimStartMs: Long,
     trimEndMs: Long,
@@ -1023,31 +1033,34 @@ private fun InteractiveMediaTrimmerBar(
 ) {
     val colors = LocalGrabOxColors.current
     val isDark = colors.background.luminance() < 0.5f
-    val trackBg = if (isDark) Color(0xFF0C1220) else colors.surface
     val inactiveBarColor = if (isDark) Color.White.copy(alpha = 0.25f) else colors.textSecondary.copy(alpha = 0.30f)
-    val videoBaseBarColor = if (isDark) Color.White.copy(alpha = 0.14f) else colors.divider.copy(alpha = 0.55f)
-    val videoTickColor = if (isDark) Color.White.copy(alpha = 0.20f) else colors.textSecondary.copy(alpha = 0.24f)
-    val playheadColor = if (isDark) Color.White else colors.textPrimary
+    val videoBaseBarColor = if (isDark) Color.White.copy(alpha = 0.14f) else colors.divider.copy(alpha = 0.50f)
+    val videoTickColor = if (isDark) Color.White.copy(alpha = 0.22f) else colors.textSecondary.copy(alpha = 0.24f)
+    val playheadColor = if (isDark) Color(0xFFF8FAFC) else Color(0xFF0F172A)
+    val playheadCoreColor = if (isDark) Color(0xFF0C1220) else Color.White
 
     val density = LocalDensity.current
     val handleHitSlopPx = with(density) { 28.dp.toPx() }
+    val playheadPrioritySlopPx = with(density) { 18.dp.toPx() }
+    val knobZoneFromBottomPx = with(density) { 30.dp.toPx() }
     val horizontalPadPx = with(density) { 12.dp.toPx() }
+    val bandTopOffsetPx = with(density) { 4.dp.toPx() }
+    val bandBottomPadPx = with(density) { 21.dp.toPx() }
+    val knobOffsetFromBottomPx = with(density) { 10.5.dp.toPx() }
 
     val latestTotalMs by rememberUpdatedState(totalDurationMs)
     val latestStartMs by rememberUpdatedState(trimStartMs)
     val latestEndMs by rememberUpdatedState(trimEndMs)
+    val latestCurrentPosProvider by rememberUpdatedState(currentPositionProvider)
     val latestOnUpdateTrim by rememberUpdatedState(onUpdateTrimRange)
     val latestOnSeek by rememberUpdatedState(onSeekTo)
 
-    val waveformAmps = remember(seedKey) {
-        val baseHash = seedKey.hashCode()
-        List(48) { idx ->
-            val v = sin((idx * 0.62) + (baseHash and 0xFF) * 0.13) * 0.45 +
-                sin((idx * 1.45) + ((baseHash shr 8) and 0xFF) * 0.07) * 0.35 +
-                0.55
-            v.absoluteValue.toFloat().coerceIn(0.18f, 1.0f)
-        }
-    }
+    var isDraggingPlayhead by remember { mutableStateOf(false) }
+    val animatedKnobRadiusDp by animateDpAsState(
+        targetValue = if (isDraggingPlayhead) 8.5.dp else 6.8.dp,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+        label = "playheadKnobRadius"
+    )
 
     val safeTotal = totalDurationMs.coerceAtLeast(1L)
     val startFrac = (trimStartMs.toFloat() / safeTotal).coerceIn(0f, 1f)
@@ -1056,10 +1069,7 @@ private fun InteractiveMediaTrimmerBar(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(68.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(trackBg)
-            .border(1.dp, colors.divider, RoundedCornerShape(12.dp))
+            .height(78.dp)
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -1067,11 +1077,17 @@ private fun InteractiveMediaTrimmerBar(
                     val total = latestTotalMs.coerceAtLeast(1L)
                     val curStartX = horizontalPadPx + (latestStartMs.toFloat() / total) * trackW
                     val curEndX = horizontalPadPx + (latestEndMs.toFloat() / total) * trackW
+                    val curPlayX = horizontalPadPx +
+                        (latestCurrentPosProvider().toFloat() / total).coerceIn(0f, 1f) * trackW
 
                     val distStart = abs(down.position.x - curStartX)
                     val distEnd = abs(down.position.x - curEndX)
+                    val distPlay = abs(down.position.x - curPlayX)
+                    val inKnobZone = down.position.y >= size.height - knobZoneFromBottomPx
 
                     val activeHandle = when {
+                        inKnobZone && distPlay <= handleHitSlopPx -> 2
+                        distPlay <= playheadPrioritySlopPx && distPlay < distStart && distPlay < distEnd -> 2
                         distStart <= handleHitSlopPx && distEnd <= handleHitSlopPx ->
                             if (distStart <= distEnd) 0 else 1
                         distStart <= handleHitSlopPx -> 0
@@ -1115,41 +1131,46 @@ private fun InteractiveMediaTrimmerBar(
                     var tapPos = down.position
                     var isTap = false
 
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (change.isConsumed && mode == 0) {
-                            mode = -1
-                            break
-                        }
-                        if (!change.pressed) {
-                            tapPos = change.position
-                            if (mode == 0 && !change.isConsumed) {
-                                isTap = true
-                            }
-                            break
-                        }
-                        val delta = change.position - lastPos
-                        lastPos = change.position
-                        totalDx += delta.x
-                        totalDy += delta.y
-
-                        if (mode == 0) {
-                            if (abs(totalDy) > slop && abs(totalDy) > abs(totalDx)) {
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (change.isConsumed && mode == 0) {
                                 mode = -1
                                 break
-                            } else if (abs(totalDx) > slop) {
-                                mode = 1
+                            }
+                            if (!change.pressed) {
+                                tapPos = change.position
+                                if (mode == 0 && !change.isConsumed) {
+                                    isTap = true
+                                }
+                                break
+                            }
+                            val delta = change.position - lastPos
+                            lastPos = change.position
+                            totalDx += delta.x
+                            totalDy += delta.y
+
+                            if (mode == 0) {
+                                if (abs(totalDy) > slop && abs(totalDy) > abs(totalDx)) {
+                                    mode = -1
+                                    break
+                                } else if (abs(totalDx) > slop) {
+                                    mode = 1
+                                    if (activeHandle == 2) isDraggingPlayhead = true
+                                    change.consume()
+                                    applyScrubAtX(change.position.x)
+                                }
+                            } else if (mode == 1) {
                                 change.consume()
                                 applyScrubAtX(change.position.x)
                             }
-                        } else if (mode == 1) {
-                            change.consume()
-                            applyScrubAtX(change.position.x)
                         }
-                    }
-                    if (isTap && activeHandle == 2) {
-                        latestOnSeek(xToMs(tapPos.x))
+                        if (isTap && activeHandle == 2) {
+                            latestOnSeek(xToMs(tapPos.x))
+                        }
+                    } finally {
+                        isDraggingPlayhead = false
                     }
                 }
             }
@@ -1162,90 +1183,181 @@ private fun InteractiveMediaTrimmerBar(
             val startX = horizontalPadPx + startFrac * trackW
             val endX = horizontalPadPx + endFrac * trackW
             val playX = horizontalPadPx + playFrac * trackW
-            val centerY = size.height / 2f
+            val bandTop = bandTopOffsetPx
+            val bandBottom = (size.height - bandBottomPadPx).coerceAtLeast(bandTop + 20f)
+            val bandHeight = bandBottom - bandTop
+            val bandCenterY = bandTop + bandHeight / 2f
+
+            val amps: List<Float> = when (waveformState) {
+                is WaveformState.Ready -> waveformState.peaks
+                WaveformState.Loading,
+                WaveformState.Idle,
+                WaveformState.Unavailable -> List(48) { 0.14f }
+            }
+            val barAlphaMultiplier = 1f
 
             if (isAudioWaveform) {
-                val barCount = waveformAmps.size
+                val barCount = amps.size.coerceAtLeast(1)
                 val slotW = trackW / barCount
-                val barW = (slotW * 0.56f).coerceAtLeast(2f)
-                val maxBarH = size.height * 0.66f
-                waveformAmps.forEachIndexed { idx, amp ->
+                val barW = (slotW * 0.54f).coerceAtLeast(2f)
+                val maxBarH = bandHeight * 0.78f
+                amps.forEachIndexed { idx, amp ->
                     val bx = horizontalPadPx + idx * slotW + (slotW - barW) / 2f
                     val centerBar = bx + barW / 2f
                     val inSelection = centerBar in startX..endX
-                    val barH = maxBarH * amp
+                    val barH = (maxBarH * amp).coerceAtLeast(4f)
+                    val baseColor = if (inSelection) accent else inactiveBarColor
                     drawRoundRect(
-                        color = if (inSelection) accent else inactiveBarColor,
-                        topLeft = Offset(bx, centerY - barH / 2f),
+                        color = baseColor.copy(alpha = (baseColor.alpha * barAlphaMultiplier).coerceIn(0.08f, 1f)),
+                        topLeft = Offset(bx, bandCenterY - barH / 2f),
                         size = Size(barW, barH),
                         cornerRadius = CornerRadius(barW / 2f, barW / 2f)
                     )
                 }
             } else {
-                val stripH = size.height * 0.54f
-                val stripTop = centerY - stripH / 2f
+                val stripTop = bandTop + bandHeight * 0.10f
+                val stripH = bandHeight * 0.80f
+                val stripBottom = stripTop + stripH
                 drawRoundRect(
                     color = videoBaseBarColor,
                     topLeft = Offset(horizontalPadPx, stripTop),
                     size = Size(trackW, stripH),
                     cornerRadius = CornerRadius(8f, 8f)
                 )
+
+                // Video timeline divider ticks in the upper strip
                 val ticks = 18
                 for (i in 1 until ticks) {
                     val tx = horizontalPadPx + (trackW * i / ticks)
                     drawLine(
                         color = videoTickColor,
-                        start = Offset(tx, stripTop + 4f),
-                        end = Offset(tx, stripTop + stripH - 4f),
-                        strokeWidth = 1.5f
+                        start = Offset(tx, stripTop + 3f),
+                        end = Offset(tx, stripTop + stripH * 0.30f),
+                        strokeWidth = 1.4f
                     )
                 }
-                drawRoundRect(
-                    color = accent.copy(alpha = if (isDark) 0.36f else 0.25f),
-                    topLeft = Offset(startX, stripTop),
-                    size = Size((endX - startX).coerceAtLeast(4f), stripH),
-                    cornerRadius = CornerRadius(8f, 8f)
-                )
+
+                // Translucent continuous filled audio silhouette (distinct mountain contour vs MP3 capsule bars)
+                if (amps.size >= 2) {
+                    val waveBaseline = stripBottom - 2f
+                    val waveMaxH = stripH * 0.82f
+                    val stepX = trackW / (amps.size - 1).coerceAtLeast(1)
+                    val points = List(amps.size) { i ->
+                        Offset(
+                            horizontalPadPx + i * stepX,
+                            (waveBaseline - amps[i].coerceIn(0.04f, 1f) * waveMaxH).coerceAtLeast(stripTop + 3f)
+                        )
+                    }
+
+                    val curvePath = Path().apply {
+                        moveTo(points.first().x, points.first().y)
+                        for (i in 0 until points.lastIndex) {
+                            val curr = points[i]
+                            val next = points[i + 1]
+                            val midX = (curr.x + next.x) / 2f
+                            val midY = (curr.y + next.y) / 2f
+                            quadraticBezierTo(curr.x, curr.y, midX, midY)
+                        }
+                        lineTo(points.last().x, points.last().y)
+                    }
+                    val fillPath = Path().apply {
+                        addPath(curvePath)
+                        lineTo(points.last().x, waveBaseline)
+                        lineTo(points.first().x, waveBaseline)
+                        close()
+                    }
+
+                    val inactiveFillAlpha = (if (isDark) 0.20f else 0.18f) * barAlphaMultiplier
+                    val inactiveStrokeAlpha = (if (isDark) 0.36f else 0.34f) * barAlphaMultiplier
+                    val baseWaveColor = if (isDark) Color.White else colors.textSecondary
+                    drawPath(path = fillPath, color = baseWaveColor.copy(alpha = inactiveFillAlpha))
+                    drawPath(
+                        path = curvePath,
+                        color = baseWaveColor.copy(alpha = inactiveStrokeAlpha),
+                        style = Stroke(width = 1.3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+
+                    clipRect(
+                        left = startX.coerceIn(horizontalPadPx, horizontalPadPx + trackW),
+                        top = stripTop,
+                        right = endX.coerceIn(startX, horizontalPadPx + trackW),
+                        bottom = stripBottom
+                    ) {
+                        drawRect(
+                            color = accent.copy(alpha = if (isDark) 0.14f else 0.08f),
+                            topLeft = Offset(startX, stripTop),
+                            size = Size((endX - startX).coerceAtLeast(4f), stripH)
+                        )
+                        drawPath(
+                            path = fillPath,
+                            color = accent.copy(alpha = (if (isDark) 0.44f else 0.32f) * barAlphaMultiplier)
+                        )
+                        drawPath(
+                            path = curvePath,
+                            color = accent.copy(alpha = (if (isDark) 0.85f else 0.72f) * barAlphaMultiplier),
+                            style = Stroke(width = 1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                        )
+                    }
+                }
             }
 
+            // Active top and bottom selection rails
             drawRect(
                 color = accent,
-                topLeft = Offset(startX, 6f),
+                topLeft = Offset(startX, bandTop),
                 size = Size((endX - startX).coerceAtLeast(2f), 4f)
             )
             drawRect(
                 color = accent,
-                topLeft = Offset(startX, size.height - 10f),
+                topLeft = Offset(startX, bandBottom - 4f),
                 size = Size((endX - startX).coerceAtLeast(2f), 4f)
             )
 
-            drawLine(
-                color = playheadColor,
-                start = Offset(playX, 6f),
-                end = Offset(playX, size.height - 6f),
-                strokeWidth = 3f
-            )
-            drawCircle(
-                color = playheadColor,
-                radius = 5f,
-                center = Offset(playX, 8f)
-            )
-
+            // Left and right blue trim boundary handles
             listOf(startX, endX).forEach { hx ->
                 val hw = 14f
                 drawRoundRect(
                     color = accent,
-                    topLeft = Offset(hx - hw / 2f, 4f),
-                    size = Size(hw, size.height - 8f),
+                    topLeft = Offset(hx - hw / 2f, bandTop - 2f),
+                    size = Size(hw, bandHeight + 4f),
                     cornerRadius = CornerRadius(hw / 2f, hw / 2f)
                 )
                 drawLine(
                     color = Color.White,
-                    start = Offset(hx, centerY - 10f),
-                    end = Offset(hx, centerY + 10f),
-                    strokeWidth = 2.5f
+                    start = Offset(hx, bandCenterY - 10f),
+                    end = Offset(hx, bandCenterY + 10f),
+                    strokeWidth = 2.5f,
+                    cap = StrokeCap.Round
                 )
             }
+
+            // Ergonomic Playhead Pin with circular knob ("pentolan") on bottom for unobstructed dragging
+            val knobRadiusPx = animatedKnobRadiusDp.toPx()
+            val stemWidthPx = 2.4.dp.toPx()
+            val knobCenterYPx = size.height - knobOffsetFromBottomPx
+            drawLine(
+                color = playheadColor,
+                start = Offset(playX, bandTop - 1.5f),
+                end = Offset(playX, knobCenterYPx),
+                strokeWidth = stemWidthPx,
+                cap = StrokeCap.Round
+            )
+            drawCircle(
+                color = playheadColor.copy(alpha = if (isDraggingPlayhead) 0.24f else 0.14f),
+                radius = knobRadiusPx + 3.dp.toPx(),
+                center = Offset(playX, knobCenterYPx)
+            )
+            drawCircle(
+                color = playheadColor,
+                radius = knobRadiusPx,
+                center = Offset(playX, knobCenterYPx)
+            )
+            drawCircle(
+                color = playheadCoreColor,
+                radius = (knobRadiusPx * 0.48f),
+                center = Offset(playX, knobCenterYPx),
+                style = Stroke(width = 1.6.dp.toPx())
+            )
         }
     }
 }

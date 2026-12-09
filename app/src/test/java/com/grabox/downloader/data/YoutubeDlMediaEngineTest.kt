@@ -363,7 +363,7 @@ class YoutubeDlMediaEngineTest {
         assertTrue(chain!!.startsWith("asetpts=PTS-STARTPTS,"))
         assertTrue(chain.contains("afade=t=in:st=0:d=2.000"))
         assertTrue(chain.contains("afade=t=out:st=17.000:d=3.000"))
-        assertTrue(chain.contains("volume=1.75"))
+        assertTrue(chain.contains("volume=2.82"))
         assertTrue(chain.contains("alimiter=limit=0.98:attack=5:release=50:level=0"))
 
         val attenuate = YoutubeDlMediaEngine.buildAudioFilterChain(
@@ -413,7 +413,7 @@ class YoutubeDlMediaEngineTest {
         assertTrue(mp3Cmd.contains("44100"))
         assertTrue(mp3Cmd.any { it.contains("afade=t=in:st=0:d=2.000") })
         assertTrue(mp3Cmd.any { it.contains("afade=t=out:st=17.000:d=3.000") })
-        assertTrue(mp3Cmd.any { it.contains("alimiter=limit=0.98") })
+        assertTrue(mp3Cmd.any { it.contains("volume=2.00") && it.contains("alimiter=limit=0.98") })
 
         val mp4In = File("in.mp4")
         val mp4Trim = File("trim.mp4")
@@ -442,7 +442,10 @@ class YoutubeDlMediaEngineTest {
         assertTrue(fxCmd.contains("copy"))
         assertTrue(fxCmd.contains("aac"))
         assertTrue(fxCmd.contains("256k"))
-        assertTrue(fxCmd.any { it.contains("volume=2.00") && it.contains("alimiter") })
+        assertTrue(fxCmd.any { it.contains("volume=3.98") && it.contains("alimiter") })
+        assertEquals(0.0, com.grabox.downloader.domain.MediaEditConfig.boostDbForPercent(100), 0.0001)
+        assertEquals(12.0, com.grabox.downloader.domain.MediaEditConfig.boostDbForPercent(200), 0.0001)
+        assertEquals(3.981, com.grabox.downloader.domain.MediaEditConfig.linearGainForPercent(200), 0.01)
     }
 
     @Test

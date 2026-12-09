@@ -1,6 +1,7 @@
 package com.grabox.downloader.domain
 
 import java.util.Locale
+import kotlin.math.pow
 
 enum class PlatformSource(val displayName: String) {
     YOUTUBE("YouTube"),
@@ -22,6 +23,17 @@ enum class PreviewSectionTab(val label: String) {
     MP3("Audio MP3"),
     MP4("Video MP4"),
     EDIT("Edit")
+}
+
+sealed interface WaveformState {
+    data object Idle : WaveformState
+    data object Loading : WaveformState
+    data class Ready(
+        val peaks: List<Float>,
+        val isRealAudio: Boolean,
+        val hasAudio: Boolean = true
+    ) : WaveformState
+    data object Unavailable : WaveformState
 }
 
 data class MediaEditConfig(
@@ -110,6 +122,20 @@ data class MediaEditConfig(
         const val MIN_TRIM_MS = 1_000L
         const val MAX_FADE_SECONDS = 10
         const val MAX_VOLUME_PERCENT = 200
+        const val MAX_BOOST_DB = 12.0
+
+        fun boostDbForPercent(volumePercent: Int): Double {
+            val clamped = volumePercent.coerceIn(0, MAX_VOLUME_PERCENT)
+            if (clamped <= 100) return 0.0
+            return ((clamped - 100) / 100.0) * MAX_BOOST_DB
+        }
+
+        fun linearGainForPercent(volumePercent: Int): Double {
+            val clamped = volumePercent.coerceIn(0, MAX_VOLUME_PERCENT)
+            if (clamped == 0) return 0.0
+            if (clamped <= 100) return clamped / 100.0
+            return 10.0.pow(boostDbForPercent(clamped) / 20.0)
+        }
 
         fun defaultFor(durationSeconds: Int, targetFormat: OutputFormat = OutputFormat.MP3): MediaEditConfig {
             val totalMs = durationSeconds.coerceAtLeast(0) * 1000L

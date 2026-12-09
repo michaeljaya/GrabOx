@@ -116,9 +116,11 @@ class MainActivity : ComponentActivity() {
                 Box(modifier = Modifier.fillMaxSize()) {
                     GrabOxScreen(
                         state = state,
+                        urlField = viewModel.urlInputField,
                         customFileName = viewModel.customFileNameField,
                         customCreator = viewModel.customCreatorField,
-                        onUrlChange = viewModel::onUrlInputChanged,
+                        onUrlFieldChange = viewModel::onUrlInputChanged,
+                        onResetUrlCursorToStart = viewModel::resetUrlCursorToStart,
                         onClearUrl = viewModel::onClearUrl,
                         onAnalyzeUrl = viewModel::analyzeCurrentUrl,
                         onCancelMetadata = viewModel::cancelMetadataFetch,

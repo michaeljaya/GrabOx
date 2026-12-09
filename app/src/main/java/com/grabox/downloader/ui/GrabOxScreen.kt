@@ -13,6 +13,7 @@ import androidx.compose.animation.ExperimentalAnimationApi
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -97,6 +98,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -127,10 +129,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -162,7 +166,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.roundToInt
 
 private val LocalImeBottomPx = compositionLocalOf { 0 }
 private val LocalViewportHeightPx = compositionLocalOf { 0 }
@@ -171,9 +177,11 @@ private val LocalViewportHeightPx = compositionLocalOf { 0 }
 @Composable
 fun GrabOxScreen(
     state: GrabOxUiState,
+    urlField: TextFieldValue,
     customFileName: TextFieldValue,
     customCreator: TextFieldValue,
-    onUrlChange: (String) -> Unit,
+    onUrlFieldChange: (TextFieldValue) -> Unit,
+    onResetUrlCursorToStart: () -> Unit,
     onClearUrl: () -> Unit,
     onAnalyzeUrl: () -> Unit,
     onCancelMetadata: () -> Unit,
@@ -260,52 +268,70 @@ fun GrabOxScreen(
                 var downloadsCardTopPx by remember { mutableIntStateOf(0) }
                 var previewScrollToken by remember { mutableIntStateOf(0) }
                 var lastHandledPreviewScrollToken by remember { mutableIntStateOf(0) }
+                var previewScrollTriggerId by remember { mutableIntStateOf(0) }
                 var previewPlayerScrollToken by remember { mutableIntStateOf(0) }
                 var downloadScrollToken by remember { mutableIntStateOf(0) }
                 var lastHandledDownloadScrollToken by remember { mutableIntStateOf(0) }
-                var previousPreviewState by remember { mutableStateOf(state.previewState) }
+                var downloadScrollTriggerId by remember { mutableIntStateOf(0) }
 
-                LaunchedEffect(state.previewState, previewScrollToken, isWideLayout) {
-                    val movedFromLoading = previousPreviewState is PreviewPanelState.Loading &&
-                        (state.previewState is PreviewPanelState.Ready || state.previewState is PreviewPanelState.Error)
-                    val explicitRequest = previewScrollToken != lastHandledPreviewScrollToken &&
-                        (state.previewState is PreviewPanelState.Ready || state.previewState is PreviewPanelState.Error)
-                    previousPreviewState = state.previewState
+                // Key preview identity only by card kind/source so waveformState or duration updates never cancel active scroll
+                val previewPanelIdentity = when (val ps = state.previewState) {
+                    PreviewPanelState.Empty -> "empty"
+                    is PreviewPanelState.Loading -> "loading|${ps.canonicalUrl}|${ps.startedAtMillis}"
+                    is PreviewPanelState.Error -> "error|${ps.retryUrl}|${ps.code}|${ps.message}"
+                    is PreviewPanelState.Ready -> "ready|${ps.preview.canonicalUrl}"
+                }
+                val isPreviewTerminalPanel = state.previewState is PreviewPanelState.Ready ||
+                    state.previewState is PreviewPanelState.Error
+                var previousPreviewPanelIdentity by remember { mutableStateOf(previewPanelIdentity) }
 
-                    if (movedFromLoading || explicitRequest) {
-                        lastHandledPreviewScrollToken = previewScrollToken
-                        delay(45L)
-                        waitForScrollLayoutSettle(scrollState)
-                        val targetY = (previewCardTopPx - scrollTopMarginPx).coerceIn(0, scrollState.maxValue)
-                        scrollState.animateScrollTo(
-                            value = targetY,
-                            animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing)
-                        )
+                SideEffect {
+                    val movedFromLoading = previousPreviewPanelIdentity.startsWith("loading|") && isPreviewTerminalPanel
+                    val explicitPreviewRequest = previewScrollToken != lastHandledPreviewScrollToken && isPreviewTerminalPanel
+                    if (previousPreviewPanelIdentity != previewPanelIdentity) {
+                        previousPreviewPanelIdentity = previewPanelIdentity
                     }
-                }
+                    if (movedFromLoading || explicitPreviewRequest) {
+                        lastHandledPreviewScrollToken = previewScrollToken
+                        previewScrollTriggerId++
+                    }
 
-                LaunchedEffect(previewPlayerScrollToken) {
-                    if (previewPlayerScrollToken <= 0) return@LaunchedEffect
-                    withFrameNanos { }
-                    val targetY = (previewCardTopPx - scrollTopMarginPx).coerceIn(0, scrollState.maxValue)
-                    scrollState.animateScrollTo(
-                        value = targetY,
-                        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing)
-                    )
-                }
-
-                LaunchedEffect(state.jobs.firstOrNull()?.id, downloadScrollToken, isWideLayout) {
                     if (!isWideLayout &&
                         downloadScrollToken != lastHandledDownloadScrollToken &&
                         state.jobs.isNotEmpty()
                     ) {
                         lastHandledDownloadScrollToken = downloadScrollToken
-                        waitForScrollLayoutSettle(scrollState)
-                        val targetY = (downloadsCardTopPx - scrollTopMarginPx).coerceIn(0, scrollState.maxValue)
-                        scrollState.animateScrollTo(
-                            value = targetY,
-                            animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing)
-                        )
+                        downloadScrollTriggerId++
+                    }
+                }
+
+                LaunchedEffect(previewScrollTriggerId) {
+                    if (previewScrollTriggerId <= 0) return@LaunchedEffect
+                    scrollState.animateScrollToLiveTarget(
+                        durationMillis = 440,
+                        easing = FastOutSlowInEasing
+                    ) {
+                        (previewCardTopPx - scrollTopMarginPx).coerceAtLeast(0)
+                    }
+                }
+
+                LaunchedEffect(previewPlayerScrollToken) {
+                    if (previewPlayerScrollToken <= 0) return@LaunchedEffect
+                    scrollState.animateScrollToLiveTarget(
+                        durationMillis = 410,
+                        easing = FastOutSlowInEasing
+                    ) {
+                        (previewCardTopPx - scrollTopMarginPx).coerceAtLeast(0)
+                    }
+                }
+
+                LaunchedEffect(downloadScrollTriggerId) {
+                    if (downloadScrollTriggerId <= 0 || isWideLayout) return@LaunchedEffect
+                    scrollState.animateScrollToLiveTarget(
+                        durationMillis = 440,
+                        easing = FastOutSlowInEasing
+                    ) {
+                        (downloadsCardTopPx - scrollTopMarginPx).coerceAtLeast(0)
                     }
                 }
 
@@ -327,9 +353,10 @@ fun GrabOxScreen(
                                 verticalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
                                 UrlInputCard(
-                                    urlInput = state.urlInput,
+                                    urlField = urlField,
                                     isFetching = state.previewState is PreviewPanelState.Loading,
-                                    onUrlChange = onUrlChange,
+                                    onUrlFieldChange = onUrlFieldChange,
+                                    onResetUrlCursorToStart = onResetUrlCursorToStart,
                                     onClearUrl = onClearUrl,
                                     onAnalyzeUrl = {
                                         previewScrollToken++
@@ -395,9 +422,10 @@ fun GrabOxScreen(
                         }
                     } else {
                         UrlInputCard(
-                            urlInput = state.urlInput,
+                            urlField = urlField,
                             isFetching = state.previewState is PreviewPanelState.Loading,
-                            onUrlChange = onUrlChange,
+                            onUrlFieldChange = onUrlFieldChange,
+                            onResetUrlCursorToStart = onResetUrlCursorToStart,
                             onClearUrl = onClearUrl,
                             onAnalyzeUrl = {
                                 previewScrollToken++
@@ -578,7 +606,18 @@ fun GrabOxScreen(
                     color = colors.accentPrimary,
                     fontWeight = FontWeight.Medium
                 )
-                Spacer(modifier = Modifier.height(4.dp))
+                val uriHandler = LocalUriHandler.current
+                TactileTintedButton(
+                    label = "Rilis Aplikasi",
+                    iconRes = R.drawable.ic_open_external,
+                    onClick = {
+                        showInfoSheet = false
+                        runCatching {
+                            uriHandler.openUri("https://github.com/michaeljaya/GrabOx/releases")
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
                 TactilePrimaryButton(
                     label = if (state.isUpdatingEngine) "Memeriksa pembaruan..." else "Periksa Pembaruan",
                     enabled = !state.isUpdatingEngine,
@@ -775,18 +814,35 @@ private fun BannerNotice(
 
 @Composable
 private fun UrlInputCard(
-    urlInput: String,
+    urlField: TextFieldValue,
     isFetching: Boolean,
-    onUrlChange: (String) -> Unit,
+    onUrlFieldChange: (TextFieldValue) -> Unit,
+    onResetUrlCursorToStart: () -> Unit,
     onClearUrl: () -> Unit,
     onAnalyzeUrl: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
     val clipboard = LocalClipboardManager.current
     val focusManager = LocalFocusManager.current
-    val keyboardController = LocalSoftwareKeyboardController.current
     val urlFocusRequester = remember { FocusRequester() }
-    val urlBoxInteraction = remember { MutableInteractionSource() }
+    var isUrlExpanded by remember { mutableStateOf(true) }
+    var previousFetching by remember { mutableStateOf(isFetching) }
+
+    val submitAnalyze: () -> Unit = {
+        isUrlExpanded = false
+        focusManager.clearFocus()
+        onResetUrlCursorToStart()
+        onAnalyzeUrl()
+    }
+
+    LaunchedEffect(isFetching) {
+        if (isFetching && !previousFetching && urlField.text.isNotBlank()) {
+            isUrlExpanded = false
+            focusManager.clearFocus()
+            onResetUrlCursorToStart()
+        }
+        previousFetching = isFetching
+    }
 
     Surface(
         color = colors.surface,
@@ -809,18 +865,17 @@ private fun UrlInputCard(
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(
-                        interactionSource = urlBoxInteraction,
-                        indication = null
-                    ) {
-                        urlFocusRequester.requestFocus()
-                        keyboardController?.show()
-                    }
+                    .animateContentSize(
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow
+                        )
+                    )
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        .padding(end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     val inputTextStyle = MaterialTheme.typography.bodyLarge.copy(
@@ -829,37 +884,43 @@ private fun UrlInputCard(
                         color = colors.textPrimary
                     )
                     BasicTextField(
-                        value = urlInput,
-                        onValueChange = onUrlChange,
+                        value = urlField,
+                        onValueChange = { next ->
+                            isUrlExpanded = true
+                            onUrlFieldChange(next)
+                        },
                         textStyle = inputTextStyle,
                         cursorBrush = SolidColor(colors.accentPrimary),
                         singleLine = false,
-                        maxLines = 3,
+                        maxLines = if (isUrlExpanded) Int.MAX_VALUE else 2,
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Uri,
                             imeAction = ImeAction.Search
                         ),
                         keyboardActions = KeyboardActions(
-                            onSearch = {
-                                focusManager.clearFocus()
-                                onAnalyzeUrl()
-                            }
+                            onSearch = { submitAnalyze() }
                         ),
                         modifier = Modifier
                             .weight(1f)
-                            .padding(vertical = 10.dp)
-                            .focusRequester(urlFocusRequester),
+                            .focusRequester(urlFocusRequester)
+                            .onFocusChanged { focusState ->
+                                if (focusState.isFocused) {
+                                    isUrlExpanded = true
+                                }
+                            },
                         decorationBox = { innerTextField ->
                             Box(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 4.dp, top = 14.dp, bottom = 14.dp),
                                 contentAlignment = Alignment.TopStart
                             ) {
-                                if (urlInput.isEmpty()) {
+                                if (urlField.text.isEmpty()) {
                                     Text(
                                         text = "Tempel tautan video atau musik",
                                         style = inputTextStyle,
                                         color = colors.textSecondary,
-                                        modifier = Modifier.padding(start = 3.dp)
+                                        modifier = Modifier.padding(start = 2.dp)
                                     )
                                 }
                                 innerTextField()
@@ -867,9 +928,12 @@ private fun UrlInputCard(
                         }
                     )
 
-                    if (urlInput.isNotEmpty()) {
+                    if (urlField.text.isNotEmpty()) {
                         IconButton(
-                            onClick = onClearUrl,
+                            onClick = {
+                                isUrlExpanded = true
+                                onClearUrl()
+                            },
                             modifier = Modifier
                                 .size(48.dp)
                                 .clip(CircleShape)
@@ -896,7 +960,8 @@ private fun UrlInputCard(
                     onClick = {
                         val text = runCatching { clipboard.getText()?.text?.trim().orEmpty() }.getOrDefault("")
                         if (text.isNotEmpty()) {
-                            onUrlChange(text)
+                            isUrlExpanded = true
+                            onUrlFieldChange(TextFieldValue(text, TextRange(text.length)))
                             focusManager.clearFocus()
                         }
                     },
@@ -905,11 +970,8 @@ private fun UrlInputCard(
 
                 TactilePrimaryButton(
                     label = if (isFetching) "Memeriksa..." else "Periksa",
-                    enabled = urlInput.isNotBlank() && !isFetching,
-                    onClick = {
-                        focusManager.clearFocus()
-                        onAnalyzeUrl()
-                    },
+                    enabled = urlField.text.isNotBlank() && !isFetching,
+                    onClick = submitAnalyze,
                     leadingVector = Icons.Rounded.Search,
                     modifier = Modifier.weight(0.58f)
                 )
@@ -962,12 +1024,6 @@ private fun PreviewStateContainer(
         transitionSpec = {
             fadeIn(tween(220)) togetherWith fadeOut(tween(180))
         },
-        modifier = Modifier.animateContentSize(
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = Spring.StiffnessMediumLow
-            )
-        ),
         label = "previewStateTransition"
     ) { target ->
         when (target) {
@@ -1728,7 +1784,7 @@ private fun ReadyPreviewCard(
                             totalDurationMs = resolvedDurationMs,
                             currentPositionProvider = { previewController.currentPositionMs },
                             isPlaying = previewController.isPlaying,
-                            seedKey = activeClip?.clipUrl ?: preview.canonicalUrl,
+                            waveformState = state.waveformState,
                             activeThumbnailModel = activeThumbnailModel,
                             hasCustomThumbnail = hasCustomThumbnail,
                             onSelectTargetFormat = onSelectEditTargetFormat,
@@ -2883,6 +2939,7 @@ private fun DownloadJobDetailOverlay(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
                         .padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -3045,36 +3102,66 @@ private fun DetailInfoRow(label: String, value: String) {
             text = label,
             style = MaterialTheme.typography.bodySmall,
             color = colors.textSecondary,
-            modifier = Modifier.weight(0.40f)
+            modifier = Modifier.weight(0.36f)
         )
         Text(
             text = value,
-            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontFeatureSettings = "tnum",
+                lineHeight = 18.sp
+            ),
             fontWeight = FontWeight.Medium,
             color = colors.textPrimary,
             textAlign = TextAlign.End,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(0.60f)
+            modifier = Modifier.weight(0.64f)
         )
     }
 }
 
-private suspend fun waitForScrollLayoutSettle(scrollState: ScrollState) {
-    withTimeoutOrNull(1000L) {
-        var stableFrames = 0
-        var previousMax = -1
-        while (true) {
-            withFrameNanos { }
-            val currentMax = scrollState.maxValue
-            if (currentMax > 0 && currentMax == previousMax) {
-                stableFrames++
-                if (stableFrames >= 3) break
-            } else {
-                stableFrames = 0
-                previousMax = currentMax
+private suspend fun ScrollState.animateScrollToLiveTarget(
+    durationMillis: Int,
+    easing: Easing = FastOutSlowInEasing,
+    targetProvider: () -> Int
+) {
+    withFrameNanos { }
+    withFrameNanos { }
+    if (maxValue == 0) {
+        withTimeoutOrNull(180L) {
+            while (maxValue == 0) {
+                withFrameNanos { }
             }
         }
+    }
+
+    val startY = value.toFloat()
+    val startNanos = withFrameNanos { it }
+    val durationNanos = durationMillis.coerceAtLeast(1).toLong() * 1_000_000L
+
+    scroll {
+        while (true) {
+            val nowNanos = withFrameNanos { it }
+            val fraction = ((nowNanos - startNanos).toFloat() / durationNanos.toFloat()).coerceIn(0f, 1f)
+            val eased = easing.transform(fraction)
+            val liveTarget = targetProvider().coerceIn(0, maxValue).toFloat()
+            val desiredPx = (startY + (liveTarget - startY) * eased).roundToInt()
+            val delta = (desiredPx - value).toFloat()
+            if (delta != 0f) {
+                scrollBy(delta)
+            }
+            if (fraction >= 1f) break
+        }
+    }
+
+    // Settle any residual shift after AnimatedContent SizeTransform or IME hide finishes
+    repeat(3) {
+        withFrameNanos { }
+    }
+    val finalTarget = targetProvider().coerceIn(0, maxValue)
+    if (abs(finalTarget - value) >= 4) {
+        animateScrollTo(
+            value = finalTarget,
+            animationSpec = tween(durationMillis = 160, easing = easing)
+        )
     }
 }
 

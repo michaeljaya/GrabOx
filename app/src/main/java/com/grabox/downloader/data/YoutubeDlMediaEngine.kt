@@ -1896,7 +1896,7 @@ class YoutubeDlMediaEngine(
             if (clampedVol == 0) {
                 filters += "volume=0"
             } else if (clampedVol != 100) {
-                val gain = clampedVol / 100.0
+                val gain = MediaEditConfig.linearGainForPercent(clampedVol)
                 filters += String.format(Locale.US, "volume=%.2f", gain)
                 if (clampedVol > 100) {
                     // Preserve lossless headroom during boost with soft true-peak limiter in 32-bit float
@@ -2063,7 +2063,7 @@ class YoutubeDlMediaEngine(
                         val f = formats.optJSONObject(i) ?: continue
                         if (f.optBoolean("has_drm", false)) continue
                         val url = f.optString("url").trim()
-                        if (!url.startsWith("http://") && !url.startsWith("https://")) continue
+                        if (!url.startsWith("https://")) continue
                         val ext = f.optNonNullString("ext", "").lowercase(Locale.US)
                         val vcodec = f.optNonNullString("vcodec", "unknown").lowercase(Locale.US)
                         // Skip image storyboards / thumbnails so video preview never renders a static sheet
@@ -2136,7 +2136,7 @@ class YoutubeDlMediaEngine(
 
             val topUrl = (entry ?: root).optString("url").trim()
                 .takeIf { url ->
-                    (url.startsWith("http://") || url.startsWith("https://")) &&
+                    url.startsWith("https://") &&
                         !url.endsWith(".jpg", ignoreCase = true) &&
                         !url.endsWith(".png", ignoreCase = true) &&
                         !url.endsWith(".webp", ignoreCase = true)

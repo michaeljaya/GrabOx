@@ -14,9 +14,9 @@ Aplikasi Android (Kotlin & Jetpack Compose) untuk mengunduh **MP3** (`128–320 
 - **Konversi & Metadata Lokal**: Ekstraksi audio MP3 (`128`, `192`, `256`, `320 kbps`) dan video MP4 berbagai resolusi melalui `yt-dlp` dan `FFmpeg` di perangkat, dilengkapi pengeditan **Nama Berkas** dan **Artis atau Kreator** ke tag ID3v2/MP4 serta `MediaStore` (`Music/GrabOx` dan `Movies/GrabOx`).
 - **Riwayat, Tema & Navigasi**: Antrean unduhan latar depan (`DownloadForegroundService`), hapus satuan maupun **Hapus Semua** riwayat dengan animasi, *auto-scroll* cerdas ke pratinjau/unduhan, pembaruan otomatis engine `yt-dlp`, serta dukungan **Tema Terang** dan **Tema Gelap**.
 
-## Alur Kerja & Tampilan Aplikasi
+## Tampilan Aplikasi
 
-Berikut tampilan antarmuka **GrabOx** disusun sesuai alur penggunaan dari awal hingga akhir pada **Tema Terang** dan **Tema Gelap**.
+Berikut tampilan antarmuka **GrabOx** pada **Tema Terang** dan **Tema Gelap**.
 
 ### 1. Splash Screen
 

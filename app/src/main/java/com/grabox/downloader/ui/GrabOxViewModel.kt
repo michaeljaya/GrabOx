@@ -17,10 +17,12 @@ import com.grabox.downloader.BuildConfig
 import com.grabox.downloader.data.AudioWaveformExtractor
 import com.grabox.downloader.data.DownloadHistoryStore
 import com.grabox.downloader.data.MediaStoreSaver
+import com.grabox.downloader.domain.AppLanguage
 import com.grabox.downloader.domain.AppReleaseChecker
 import com.grabox.downloader.domain.AppUpdateInfo
 import com.grabox.downloader.domain.AudioBitrate
 import com.grabox.downloader.domain.DownloadJob
+import com.grabox.downloader.domain.EngineBannerNotice
 import com.grabox.downloader.domain.EngineStatusInfo
 import com.grabox.downloader.domain.ErrorMapper
 import com.grabox.downloader.domain.FilenameSanitizer
@@ -36,6 +38,7 @@ import com.grabox.downloader.domain.UrlValidationResult
 import com.grabox.downloader.domain.UrlValidator
 import com.grabox.downloader.domain.VideoQualityOption
 import com.grabox.downloader.domain.WaveformState
+import com.grabox.downloader.domain.grabOxStringsFor
 import com.grabox.downloader.service.DownloadForegroundService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -63,7 +66,9 @@ sealed interface PreviewPanelState {
     data class Error(
         val code: GrabOxErrorCode,
         val message: String,
-        val retryUrl: String
+        val retryUrl: String,
+        val rawErrorMessage: String? = null,
+        val isValidationError: Boolean = false
     ) : PreviewPanelState
     data class Ready(
         val preview: MediaPreview,
@@ -89,10 +94,11 @@ sealed interface PreviewPanelState {
 data class GrabOxUiState(
     val urlInput: String = "",
     val isDarkTheme: Boolean = false,
+    val language: AppLanguage = AppLanguage.ID,
     val previewState: PreviewPanelState = PreviewPanelState.Empty,
     val jobs: List<DownloadJob> = emptyList(),
     val isUpdatingEngine: Boolean = false,
-    val engineBannerMessage: String? = null,
+    val bannerNotice: EngineBannerNotice? = null,
     val extractorVersion: String? = null,
     val engineStatus: EngineStatusInfo = EngineStatusInfo(),
     val appUpdateInfo: AppUpdateInfo? = null
@@ -113,9 +119,12 @@ class GrabOxViewModel(
     var customCreatorField by mutableStateOf(TextFieldValue(""))
         private set
 
+    private val initialLanguage = historyStore.loadLanguagePreference()
+
     private val _uiState = MutableStateFlow(
         GrabOxUiState(
             isDarkTheme = historyStore.loadDarkModePreference(),
+            language = initialLanguage,
             jobs = historyStore.loadHistory()
         )
     )
@@ -131,15 +140,24 @@ class GrabOxViewModel(
     private var lastReleaseCheckMs: Long = 0L
 
     init {
+        mediaEngine.setLanguage(initialLanguage)
         cleanupStaleWorkDirs()
         viewModelScope.launch {
             val initResult = mediaEngine.ensureInitialized()
             if (initResult.isSuccess) {
                 val statusSnap = mediaEngine.getEngineStatus()
-                _uiState.update {
-                    it.copy(
+                _uiState.update { state ->
+                    state.copy(
                         extractorVersion = statusSnap.ytDlpVersion ?: mediaEngine.getExtractorVersion(),
-                        engineStatus = statusSnap
+                        engineStatus = statusSnap,
+                        bannerNotice = if (statusSnap.updatedComponents.isNotEmpty()) {
+                            EngineBannerNotice.ComponentsUpdated(
+                                components = statusSnap.updatedComponents,
+                                apkUpdateTag = state.appUpdateInfo?.tagName
+                            )
+                        } else {
+                            state.bannerNotice
+                        }
                     )
                 }
                 val autoResult = mediaEngine.autoUpdateStableIfNeeded()
@@ -147,15 +165,18 @@ class GrabOxViewModel(
                     val latestStatus = mediaEngine.getEngineStatus()
                     val latestVersion = latestStatus.ytDlpVersion ?: mediaEngine.getExtractorVersion()
                     _uiState.update { state ->
+                        val nextBanner = if (updated && latestStatus.updatedComponents.isNotEmpty()) {
+                            EngineBannerNotice.ComponentsUpdated(
+                                components = latestStatus.updatedComponents,
+                                apkUpdateTag = state.appUpdateInfo?.tagName
+                            )
+                        } else {
+                            state.bannerNotice
+                        }
                         state.copy(
                             extractorVersion = latestVersion ?: state.extractorVersion,
                             engineStatus = latestStatus,
-                            engineBannerMessage = if (updated) {
-                                val verText = latestVersion?.let { " (v$it)" }.orEmpty()
-                                "Engine yt-dlp & dependensi stabil otomatis diperbarui$verText."
-                            } else {
-                                state.engineBannerMessage
-                            }
+                            bannerNotice = nextBanner
                         )
                     }
                 }
@@ -206,6 +227,38 @@ class GrabOxViewModel(
         }
     }
 
+    fun onSelectLanguage(language: AppLanguage) {
+        if (_uiState.value.language == language) return
+        historyStore.saveLanguagePreference(language)
+        mediaEngine.setLanguage(language)
+        _uiState.update { state ->
+            val relocalizedPreview = when (val p = state.previewState) {
+                is PreviewPanelState.Error -> {
+                    if (p.isValidationError) {
+                        when (val v = UrlValidator.validateAndNormalize(p.retryUrl, language)) {
+                            is UrlValidationResult.Invalid -> p.copy(code = v.code, message = v.message)
+                            is UrlValidationResult.Valid -> p
+                        }
+                    } else if (p.rawErrorMessage == null && p.code == GrabOxErrorCode.ERR_IG_IMAGE_ONLY) {
+                        p.copy(message = grabOxStringsFor(language).errorNoVideoStreamForMp4)
+                    } else {
+                        val mapped = ErrorMapper.mapExtractorException(
+                            rawMessage = p.rawErrorMessage,
+                            isDuringDownload = false,
+                            language = language
+                        )
+                        p.copy(code = mapped.code, message = mapped.userMessage)
+                    }
+                }
+                else -> p
+            }
+            state.copy(
+                language = language,
+                previewState = relocalizedPreview
+            )
+        }
+    }
+
     fun onExternalSharedText(sharedText: String?) {
         if (sharedText.isNullOrBlank()) return
         val extracted = extractHttpsUrl(sharedText) ?: sharedText.trim()
@@ -222,14 +275,17 @@ class GrabOxViewModel(
         metadataJob?.cancel()
         waveformJob?.cancel()
         mediaEngine.cancelMetadataFetch()
-        when (val validation = UrlValidator.validateAndNormalize(rawInput)) {
+        val lang = _uiState.value.language
+        val str = grabOxStringsFor(lang)
+        when (val validation = UrlValidator.validateAndNormalize(rawInput, lang)) {
             is UrlValidationResult.Invalid -> {
                 _uiState.update {
                     it.copy(
                         previewState = PreviewPanelState.Error(
                             code = validation.code,
                             message = validation.message,
-                            retryUrl = rawInput
+                            retryUrl = rawInput,
+                            isValidationError = true
                         )
                     )
                 }
@@ -246,15 +302,19 @@ class GrabOxViewModel(
                     )
                 }
                 metadataJob = viewModelScope.launch {
+                    val activeLang = _uiState.value.language
+                    val activeStr = grabOxStringsFor(activeLang)
                     val initRes = mediaEngine.ensureInitialized()
                     if (initRes.isFailure) {
-                        val mapped = ErrorMapper.mapExtractorException(initRes.exceptionOrNull()?.message)
+                        val rawMsg = initRes.exceptionOrNull()?.message
+                        val mapped = ErrorMapper.mapExtractorException(rawMsg, language = activeLang)
                         _uiState.update {
                             it.copy(
                                 previewState = PreviewPanelState.Error(
                                     code = mapped.code,
-                                    message = "Gagal menyiapkan modul pengunduh lokal di perangkat.",
-                                    retryUrl = validation.canonicalUrl
+                                    message = activeStr.errorInitLocalModule,
+                                    retryUrl = validation.canonicalUrl,
+                                    rawErrorMessage = rawMsg
                                 )
                             )
                         }
@@ -304,13 +364,15 @@ class GrabOxViewModel(
                         },
                         onFailure = { err ->
                             if (err is CancellationException) return@fold
-                            val mapped = ErrorMapper.mapExtractorException(err.message)
+                            val curLang = _uiState.value.language
+                            val mapped = ErrorMapper.mapExtractorException(err.message, language = curLang)
                             _uiState.update {
                                 it.copy(
                                     previewState = PreviewPanelState.Error(
                                         code = mapped.code,
                                         message = mapped.userMessage,
-                                        retryUrl = validation.canonicalUrl
+                                        retryUrl = validation.canonicalUrl,
+                                        rawErrorMessage = err.message
                                     )
                                 )
                             }
@@ -685,12 +747,14 @@ class GrabOxViewModel(
             ?: activeClip?.videoQualities?.firstOrNull()
             ?: preview.videoQualities.firstOrNull()
 
+        val curLang = _uiState.value.language
+        val str = grabOxStringsFor(curLang)
         if (format == OutputFormat.MP4 && selectedQuality == null) {
             _uiState.update {
                 it.copy(
                     previewState = PreviewPanelState.Error(
                         code = GrabOxErrorCode.ERR_IG_IMAGE_ONLY,
-                        message = "Tidak ada stream video yang tersedia untuk diunduh sebagai MP4.",
+                        message = str.errorNoVideoStreamForMp4,
                         retryUrl = preview.canonicalUrl
                     )
                 )
@@ -712,18 +776,16 @@ class GrabOxViewModel(
         }
         if (!MediaStoreSaver.hasMinimumFreeSpace(getApplication(), estimatedBytes)) {
             _uiState.update {
-                it.copy(
-                    engineBannerMessage = "Ruang penyimpanan perangkat hampir penuh. Kosongkan minimal 50 MB sebelum mengunduh."
-                )
+                it.copy(bannerNotice = EngineBannerNotice.StorageLow)
             }
             return
         }
 
         val baseQualityLabel = when (format) {
             OutputFormat.MP3 -> ready.selectedAudioBitrate.label
-            OutputFormat.MP4 -> selectedQuality?.label ?: "Terbaik"
+            OutputFormat.MP4 -> selectedQuality?.label ?: str.bestLabel
         }
-        val editSummary = appliedEdit?.buildSummaryLabel(totalDurationMs).orEmpty()
+        val editSummary = appliedEdit?.buildSummaryLabel(totalDurationMs, str).orEmpty()
         val qualityLabel = if (editSummary.isNotBlank()) {
             "$baseQualityLabel • $editSummary"
         } else {
@@ -758,23 +820,24 @@ class GrabOxViewModel(
             cachedInfoJsonPath = preview.cachedInfoJsonPath,
             status = JobStatus.QUEUED,
             progressPercent = 0f,
-            statusDetail = "Menunggu giliran antrean",
+            statusDetail = str.statusQueued,
             targetFileName = targetFileName
         )
 
         _uiState.update { state ->
-            state.copy(jobs = listOf(job) + state.jobs, engineBannerMessage = null)
+            state.copy(jobs = listOf(job) + state.jobs, bannerNotice = null)
         }
         launchJobWorker(job)
     }
 
     fun cancelJob(jobId: String) {
+        val str = grabOxStringsFor(_uiState.value.language)
         mediaEngine.cancelJob(jobId)
         activeCoroutines.remove(jobId)?.cancel()
         updateJob(jobId) {
             it.copy(
                 status = JobStatus.CANCELLED,
-                statusDetail = "Dibatalkan oleh pengguna",
+                statusDetail = str.cancelledByUserLabel,
                 completedAtMillis = System.currentTimeMillis()
             )
         }
@@ -783,13 +846,14 @@ class GrabOxViewModel(
     }
 
     fun retryJob(jobId: String) {
+        val str = grabOxStringsFor(_uiState.value.language)
         val existing = _uiState.value.jobs.firstOrNull { it.id == jobId } ?: return
         activeCoroutines.remove(jobId)?.cancel()
         mediaEngine.cancelJob(jobId)
         val reset = existing.copy(
             status = JobStatus.QUEUED,
             progressPercent = 0f,
-            statusDetail = "Menunggu giliran antrean",
+            statusDetail = str.statusQueued,
             errorCode = null,
             errorMessage = null,
             completedAtMillis = null
@@ -817,7 +881,10 @@ class GrabOxViewModel(
         if (_uiState.value.isUpdatingEngine) return
         viewModelScope.launch {
             _uiState.update {
-                it.copy(isUpdatingEngine = true, engineBannerMessage = "Memeriksa pembaruan rilis stabil engine & aplikasi...")
+                it.copy(
+                    isUpdatingEngine = true,
+                    bannerNotice = EngineBannerNotice.CheckingUpdates
+                )
             }
             val result = mediaEngine.updateExtractor()
             val statusSnap = mediaEngine.getEngineStatus()
@@ -829,22 +896,29 @@ class GrabOxViewModel(
             val foundUpdate = appReleaseRes.getOrNull()
             _uiState.update { state ->
                 val resolvedUpdate = if (appReleaseRes.isSuccess) foundUpdate else state.appUpdateInfo
-                val bannerText = result.fold(
-                    onSuccess = { msg ->
-                        if (resolvedUpdate != null) {
-                            "$msg · Versi aplikasi ${resolvedUpdate.tagName} tersedia."
+                val bannerNotice = result.fold(
+                    onSuccess = {
+                        if (statusSnap.updatedComponents.isNotEmpty()) {
+                            EngineBannerNotice.ComponentsUpdated(
+                                components = statusSnap.updatedComponents,
+                                apkUpdateTag = resolvedUpdate?.tagName
+                            )
                         } else {
-                            msg
+                            EngineBannerNotice.PackageUpToDate(
+                                packageSummary = statusSnap.compactSummaryLabel(),
+                                apkUpdateTag = resolvedUpdate?.tagName,
+                                hasNewerBundledUpstream = statusSnap.hasNewerUpstreamBundle || statusSnap.hasNewerUpstreamMedia3
+                            )
                         }
                     },
-                    onFailure = { "Gagal memperbarui engine saat ini. Coba lagi nanti." }
+                    onFailure = { EngineBannerNotice.UpdateFailed }
                 )
                 state.copy(
                     isUpdatingEngine = false,
                     extractorVersion = refreshedVersion ?: state.extractorVersion,
                     engineStatus = statusSnap,
                     appUpdateInfo = resolvedUpdate,
-                    engineBannerMessage = bannerText
+                    bannerNotice = bannerNotice
                 )
             }
         }
@@ -869,10 +943,11 @@ class GrabOxViewModel(
     }
 
     fun dismissBanner() {
-        _uiState.update { it.copy(engineBannerMessage = null) }
+        _uiState.update { it.copy(bannerNotice = null) }
     }
 
     fun openDownloadedMedia(context: Context, job: DownloadJob) {
+        val str = grabOxStringsFor(_uiState.value.language)
         val uriString = job.outputUriString ?: return
         val rawUri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return
         val scheme = rawUri.scheme?.lowercase() ?: return
@@ -891,11 +966,12 @@ class GrabOxViewModel(
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching {
-            context.startActivity(Intent.createChooser(viewIntent, "Buka berkas dengan"))
+            context.startActivity(Intent.createChooser(viewIntent, str.openFileChooserTitle))
         }.onFailure {
+            val folder = job.outputDisplayLocation ?: "Music/Movies"
             Toast.makeText(
                 context,
-                "Tidak ada aplikasi pemutar yang terpasang. Cek folder ${job.outputDisplayLocation ?: "Music/Movies"}.",
+                String.format(str.noPlayerToastTemplate, folder),
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -908,10 +984,11 @@ class GrabOxViewModel(
                 val appContext = getApplication<Application>()
                 val attemptWorkDir = File(appContext.cacheDir, "grabox_work/${job.id}_${System.nanoTime()}").apply { mkdirs() }
                 try {
+                    val initStr = grabOxStringsFor(_uiState.value.language)
                     updateJob(job.id) {
                         it.copy(
                             status = JobStatus.FETCHING_STREAM,
-                            statusDetail = "Menyiapkan unduhan lokal..."
+                            statusDetail = initStr.statusPreparingLocal
                         )
                     }
                     syncForegroundService()
@@ -942,7 +1019,8 @@ class GrabOxViewModel(
                                 context = appContext,
                                 title = job.title,
                                 detail = detail,
-                                progressPercent = if (stage == JobStatus.PROCESSING_FFMPEG) -1 else pct.toInt()
+                                progressPercent = if (stage == JobStatus.PROCESSING_FFMPEG) -1 else pct.toInt(),
+                                language = _uiState.value.language
                             )
                         }
                     }
@@ -970,11 +1048,12 @@ class GrabOxViewModel(
                         )
                     }
 
+                    val doneStr = grabOxStringsFor(_uiState.value.language)
                     updateJob(job.id) {
                         it.copy(
                             status = JobStatus.COMPLETED,
                             progressPercent = 100f,
-                            statusDetail = "Tersimpan di ${saved.displayLocation}",
+                            statusDetail = "${doneStr.statusSavedInPrefix} ${saved.displayLocation}",
                             outputUriString = saved.contentUri.toString(),
                             outputDisplayLocation = saved.displayLocation,
                             fileSizeBytes = saved.fileSizeBytes,
@@ -982,16 +1061,18 @@ class GrabOxViewModel(
                         )
                     }
                 } catch (e: CancellationException) {
+                    val cancelStr = grabOxStringsFor(_uiState.value.language)
                     updateJob(job.id) {
                         it.copy(
                             status = JobStatus.CANCELLED,
-                            statusDetail = "Dibatalkan",
+                            statusDetail = cancelStr.cancelledLabel,
                             completedAtMillis = System.currentTimeMillis()
                         )
                     }
                 } catch (e: Throwable) {
                     android.util.Log.w("GrabOxEngine", "Download failed [${e::class.simpleName}]: ${e.message}")
-                    val mapped = ErrorMapper.mapExtractorException(e.message, isDuringDownload = true)
+                    val failLang = _uiState.value.language
+                    val mapped = ErrorMapper.mapExtractorException(e.message, isDuringDownload = true, language = failLang)
                     updateJob(job.id) {
                         it.copy(
                             status = JobStatus.FAILED,
@@ -1046,7 +1127,8 @@ class GrabOxViewModel(
                 context = appContext,
                 title = active.title,
                 detail = active.statusDetail,
-                progressPercent = active.progressPercent.toInt()
+                progressPercent = active.progressPercent.toInt(),
+                language = _uiState.value.language
             )
         }
     }

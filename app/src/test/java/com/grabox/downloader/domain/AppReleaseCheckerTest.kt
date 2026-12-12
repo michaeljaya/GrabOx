@@ -109,4 +109,77 @@ class AppReleaseCheckerTest {
         """.trimIndent()
         assertEquals("0.18.1", AppReleaseChecker.parseMavenStableReleaseVersion(xml))
     }
+
+    @Test
+    fun `consolidates active package components and formats component update banners`() {
+        val updatedMedia3 = EngineComponentVersion("media3", "Media3 Player", "1.8.1", isOtaUpdatable = false)
+        val status = EngineStatusInfo(
+            ytDlpVersion = "2026.12.06",
+            ffmpegVersion = "0.18.1",
+            pythonVersion = "3.11",
+            quickJsVersion = "2024",
+            media3Version = "1.8.1",
+            updatedComponents = listOf(updatedMedia3)
+        )
+
+        val components = status.allActiveComponents()
+        assertEquals(5, components.size)
+        assertEquals(listOf("yt-dlp", "FFmpeg", "Media3 Player", "Python", "QuickJS"), components.map { it.displayName })
+        assertTrue(components.first { it.id == "yt-dlp" }.isOtaUpdatable)
+        assertFalse(components.first { it.id == "media3" }.isOtaUpdatable)
+
+        val idNotice = IndonesianStrings.formatBannerNotice(
+            EngineBannerNotice.ComponentsUpdated(
+                components = listOf(updatedMedia3),
+                apkUpdateTag = "v2.1.6"
+            )
+        )
+        assertTrue(idNotice.contains("Media3 Player v1.8.1"))
+        assertTrue(idNotice.contains("v2.1.6"))
+
+        val engNotice = EnglishStrings.formatBannerNotice(
+            EngineBannerNotice.ComponentsUpdated(
+                components = listOf(
+                    EngineComponentVersion("yt-dlp", "yt-dlp", "2026.12.10", isOtaUpdatable = true),
+                    updatedMedia3
+                )
+            )
+        )
+        assertTrue(engNotice.contains("yt-dlp v2026.12.10"))
+        assertTrue(engNotice.contains("Media3 Player v1.8.1"))
+
+        val upToDateEng = EnglishStrings.formatBannerNotice(
+            EngineBannerNotice.PackageUpToDate(packageSummary = status.compactSummaryLabel())
+        )
+        assertTrue(upToDateEng.contains("5 modules"))
+        assertFalse(upToDateEng.contains("5 modul "))
+    }
+
+    @Test
+    fun `formats localized fade, quality, and legacy job details across ID and ENG`() {
+        assertEquals("3 dtk", IndonesianStrings.formatFadeSeconds(3))
+        assertEquals("3s", EnglishStrings.formatFadeSeconds(3))
+        assertEquals("Best · Trim 00:01.0-00:05.0 • Vol 150%", EnglishStrings.formatQualityLabel("Terbaik · Trim 00:01.0-00:05.0 • Vol 150%"))
+        assertEquals("Standard", EnglishStrings.formatQualityLabel("Standar"))
+        assertEquals(
+            "Saved to Music/GrabOx/song.mp3",
+            EnglishStrings.formatJobStatusDetail(
+                DownloadJob(
+                    id = "1",
+                    canonicalUrl = "https://www.youtube.com/watch?v=abc",
+                    platform = PlatformSource.YOUTUBE,
+                    title = "Song",
+                    creator = "Artist",
+                    thumbnailUrl = null,
+                    outputFormat = OutputFormat.MP3,
+                    qualityLabel = "320 kbps",
+                    audioBitrate = AudioBitrate.KBPS_320,
+                    videoQuality = null,
+                    status = JobStatus.COMPLETED,
+                    progressPercent = 100f,
+                    statusDetail = "Tersimpan di Music/GrabOx/song.mp3"
+                )
+            )
+        )
+    }
 }

@@ -79,6 +79,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Warning
@@ -97,6 +98,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -152,16 +154,21 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.media3.common.MediaLibraryInfo
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.grabox.downloader.BuildConfig
 import com.grabox.downloader.R
+import com.grabox.downloader.domain.AppLanguage
 import com.grabox.downloader.domain.AppReleaseChecker
 import com.grabox.downloader.domain.AudioBitrate
 import com.grabox.downloader.domain.DownloadJob
+import com.grabox.downloader.domain.EngineBannerNotice
+import com.grabox.downloader.domain.EngineComponentVersion
 import com.grabox.downloader.domain.FilenameSanitizer
 import com.grabox.downloader.domain.GrabOxErrorCode
 import com.grabox.downloader.domain.JobStatus
+import com.grabox.downloader.domain.LocalAppStrings
 import com.grabox.downloader.domain.MediaPreview
 import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.PlatformSource
@@ -171,8 +178,6 @@ import com.grabox.downloader.ui.theme.LocalGrabOxColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.exp
@@ -219,23 +224,27 @@ fun GrabOxScreen(
     onClearHistory: () -> Unit,
     onOpenMedia: (DownloadJob) -> Unit,
     onToggleTheme: () -> Unit,
+    onSelectLanguage: (AppLanguage) -> Unit,
     onUpdateEngine: () -> Unit,
     onRefreshUpdateStatus: () -> Unit,
     onDismissBanner: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     var showInfoSheet by remember { mutableStateOf(false) }
     var selectedJobDetail by remember { mutableStateOf<DownloadJob?>(null) }
-    var latestBannerMessage by remember { mutableStateOf(state.engineBannerMessage) }
+    var latestBannerNotice by remember { mutableStateOf(state.bannerNotice) }
     var latestBannerUpdating by remember { mutableStateOf(state.isUpdatingEngine) }
-    if (state.engineBannerMessage != null) {
-        latestBannerMessage = state.engineBannerMessage
+    if (state.bannerNotice != null) {
+        latestBannerNotice = state.bannerNotice
         latestBannerUpdating = state.isUpdatingEngine
     }
 
-    LaunchedEffect(state.engineBannerMessage, state.isUpdatingEngine) {
-        if (state.engineBannerMessage != null && !state.isUpdatingEngine) {
-            delay(4200L)
+    LaunchedEffect(state.bannerNotice, state.isUpdatingEngine) {
+        val activeNotice = state.bannerNotice
+        if (activeNotice != null && !state.isUpdatingEngine) {
+            val displayDurationMs = if (activeNotice is EngineBannerNotice.ComponentsUpdated) 5200L else 4200L
+            delay(displayDurationMs)
             onDismissBanner()
         }
     }
@@ -509,9 +518,9 @@ fun GrabOxScreen(
                 }
                 }
 
-                // Keep last banner message mounted through exit so fade + slide + scale animate out cleanly
+                // Keep last banner notice mounted through exit so fade + slide + scale animate out cleanly
                 AnimatedVisibility(
-                    visible = state.engineBannerMessage != null,
+                    visible = state.bannerNotice != null,
                     enter = fadeIn(tween(260, easing = FastOutSlowInEasing)) +
                         slideInVertically(
                             animationSpec = spring(
@@ -529,9 +538,9 @@ fun GrabOxScreen(
                         .align(Alignment.TopCenter)
                         .padding(horizontal = 16.dp, vertical = 10.dp)
                 ) {
-                    latestBannerMessage?.let { msg ->
+                    latestBannerNotice?.let { notice ->
                         BannerNotice(
-                            message = msg,
+                            notice = notice,
                             isUpdating = latestBannerUpdating,
                             onDismiss = onDismissBanner
                         )
@@ -558,18 +567,48 @@ fun GrabOxScreen(
         LaunchedEffect(Unit) {
             onRefreshUpdateStatus()
         }
+        val infoSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { showInfoSheet = false },
+            sheetState = infoSheetState,
             containerColor = colors.surface,
             contentColor = colors.textPrimary
         ) {
             val updateInfo = state.appUpdateInfo
             val engineStatus = state.engineStatus
+            val activeComponents = remember(engineStatus, state.extractorVersion) {
+                val list = engineStatus.allActiveComponents()
+                if (list.isNotEmpty()) {
+                    list
+                } else {
+                    buildList {
+                        state.extractorVersion?.takeIf { it.isNotBlank() }?.let {
+                            add(EngineComponentVersion("yt-dlp", "yt-dlp", it, isOtaUpdatable = true))
+                        }
+                        add(EngineComponentVersion("media3", "Media3 Player", bundledMedia3Version(), isOtaUpdatable = false))
+                    }
+                }
+            }
+            val updatedIds = remember(engineStatus.updatedComponents) {
+                engineStatus.updatedComponents.map { it.id }.toSet()
+            }
+            var showPackageDetails by remember { mutableStateOf(false) }
+            val chevronRotation by animateFloatAsState(
+                targetValue = if (showPackageDetails) 180f else 0f,
+                animationSpec = spring(
+                    dampingRatio = 0.82f,
+                    stiffness = Spring.StiffnessMediumLow
+                ),
+                label = "packageChevron"
+            )
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
+                    .padding(bottom = 20.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
@@ -577,7 +616,7 @@ fun GrabOxScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "Tentang GrabOx",
+                        text = strings.aboutTitle,
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.textPrimary
                     )
@@ -612,7 +651,7 @@ fun GrabOxScreen(
                             shape = CircleShape
                         ) {
                             Text(
-                                text = "Rilis Baru ${updateInfo.tagName}",
+                                text = "${strings.newReleasePillPrefix} ${updateInfo.tagName}",
                                 style = MaterialTheme.typography.labelSmall.copy(
                                     fontWeight = FontWeight.Bold,
                                     fontFeatureSettings = "tnum"
@@ -624,26 +663,175 @@ fun GrabOxScreen(
                     }
                 }
                 Text(
-                    text = "Unduh MP3 dan MP4 dari YouTube, Instagram, TikTok, X, Facebook, Pinterest, Dailymotion, dan Twitch langsung di perangkat.",
+                    text = strings.aboutDescription,
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.textSecondary
                 )
-                val engineParts = buildList {
-                    val ytVer = engineStatus.ytDlpVersion ?: state.extractorVersion
-                    add(ytVer?.let { "yt-dlp v$it" } ?: "yt-dlp")
-                    add(engineStatus.ffmpegVersion?.let { "FFmpeg v$it" } ?: "FFmpeg")
-                    engineStatus.pythonVersion?.let { add("Python $it") }
-                    engineStatus.quickJsVersion?.let { add("QuickJS $it") }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = strings.languageSettingTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.textPrimary
+                    )
+                    LanguageSlidingSwitch(
+                        language = state.language,
+                        onSelectLanguage = onSelectLanguage
+                    )
                 }
-                Text(
-                    text = "${engineParts.joinToString(" · ")}\nSinkronisasi rilis stabil otomatis aktif",
-                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                    color = colors.accentPrimary,
-                    fontWeight = FontWeight.Medium
-                )
+
+                Surface(
+                    color = colors.surfaceMuted,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(0.5.dp, colors.divider),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .animateContentSize(
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        )
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showPackageDetails = !showPackageDetails }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = strings.packageComponentsTitle,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.textPrimary
+                                )
+                                Text(
+                                    text = String.format(strings.packageComponentsSubtitle, activeComponents.size),
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                    color = colors.textSecondary
+                                )
+                                if (engineStatus.updatedComponents.isNotEmpty()) {
+                                    val updatedText = engineStatus.updatedComponents
+                                        .joinToString(", ") { "${it.displayName} v${it.version}" }
+                                    Text(
+                                        text = "${strings.packageComponentUpdatedPrefix} $updatedText",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                        color = colors.accentPrimary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = colors.textSecondary,
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .graphicsLayer { rotationZ = chevronRotation }
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = showPackageDetails,
+                            enter = expandVertically(
+                                animationSpec = spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
+                            ) + fadeIn(tween(200)),
+                            exit = shrinkVertically(tween(170)) + fadeOut(tween(140))
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp)
+                                    .padding(bottom = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                HorizontalDivider(thickness = 0.5.dp, color = colors.divider)
+                                activeComponents.forEach { component ->
+                                    val wasUpdated = component.id in updatedIds
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(
+                                                text = component.displayName,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (wasUpdated) colors.accentPrimary else colors.textPrimary
+                                            )
+                                            Surface(
+                                                color = if (wasUpdated) colors.accentTint else colors.surface,
+                                                shape = CircleShape
+                                            ) {
+                                                Text(
+                                                    text = if (component.isOtaUpdatable) strings.otaTag else strings.appBundleTag,
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                                                    color = if (wasUpdated) colors.onAccentTint else colors.textSecondary,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = "v${component.version}",
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFeatureSettings = "tnum",
+                                                fontWeight = FontWeight.Medium
+                                            ),
+                                            color = if (wasUpdated) colors.accentPrimary else colors.textPrimary
+                                        )
+                                    }
+                                }
+                                if (engineStatus.hasNewerUpstreamMedia3 || engineStatus.hasNewerUpstreamBundle) {
+                                    val upstreamSummary = buildList {
+                                        if (engineStatus.hasNewerUpstreamMedia3 && !engineStatus.upstreamMedia3Version.isNullOrBlank()) {
+                                            add("Media3 ${engineStatus.upstreamMedia3Version}")
+                                        }
+                                        if (engineStatus.hasNewerUpstreamBundle && !engineStatus.upstreamEngineBundleVersion.isNullOrBlank()) {
+                                            add("Bundle ${engineStatus.upstreamEngineBundleVersion}")
+                                        }
+                                    }.joinToString(", ")
+                                    if (upstreamSummary.isNotBlank()) {
+                                        Text(
+                                            text = String.format(strings.packageNativeUpstreamHint, upstreamSummary),
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                            color = colors.accentPrimary,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = strings.packageAutoUpdateChannelNote,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary
+                                )
+                            }
+                        }
+                    }
+                }
+
                 if (updateInfo != null) {
                     Text(
-                        text = "Pembaruan APK versi ${updateInfo.tagName} telah tersedia.",
+                        text = String.format(strings.newApkNoticeFormat, updateInfo.tagName),
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontWeight = FontWeight.SemiBold,
                             fontFeatureSettings = "tnum"
@@ -653,7 +841,11 @@ fun GrabOxScreen(
                 }
                 val uriHandler = LocalUriHandler.current
                 TactileTintedButton(
-                    label = if (updateInfo != null) "Rilis Aplikasi · ${updateInfo.tagName}" else "Rilis Aplikasi",
+                    label = if (updateInfo != null) {
+                        "${strings.appReleasesButton} · ${updateInfo.tagName}"
+                    } else {
+                        strings.appReleasesButton
+                    },
                     iconRes = R.drawable.ic_open_external,
                     showBadgeDot = updateInfo != null,
                     onClick = {
@@ -666,7 +858,7 @@ fun GrabOxScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
                 TactilePrimaryButton(
-                    label = if (state.isUpdatingEngine) "Memeriksa pembaruan..." else "Periksa Pembaruan",
+                    label = if (state.isUpdatingEngine) strings.checkingUpdatesButton else strings.checkUpdatesButton,
                     enabled = !state.isUpdatingEngine,
                     onClick = {
                         onUpdateEngine()
@@ -687,6 +879,7 @@ private fun GrabOxTopBar(
     onOpenInfo: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -709,6 +902,8 @@ private fun GrabOxTopBar(
                 text = "GrabOx",
                 style = MaterialTheme.typography.headlineSmall,
                 color = colors.textPrimary,
+                maxLines = 1,
+                softWrap = false,
                 modifier = Modifier.semantics { heading() }
             )
         }
@@ -717,6 +912,7 @@ private fun GrabOxTopBar(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+
             Surface(
                 color = colors.surface,
                 shape = CircleShape,
@@ -732,9 +928,9 @@ private fun GrabOxTopBar(
                         Icon(
                             imageVector = Icons.Rounded.Info,
                             contentDescription = if (hasAppUpdate) {
-                                "Info dan pembaruan rilis baru tersedia"
+                                strings.infoBadgeDescUpdate
                             } else {
-                                "Info dan pembaruan engine"
+                                strings.infoBadgeDescDefault
                             },
                             tint = colors.textPrimary
                         )
@@ -773,7 +969,7 @@ private fun GrabOxTopBar(
                             painter = painterResource(
                                 id = if (dark) R.drawable.ic_light_mode else R.drawable.ic_dark_mode
                             ),
-                            contentDescription = if (dark) "Beralih ke mode terang" else "Beralih ke mode gelap",
+                            contentDescription = if (dark) strings.switchToLightDesc else strings.switchToDarkDesc,
                             tint = colors.textPrimary,
                             modifier = Modifier.size(22.dp)
                         )
@@ -785,17 +981,100 @@ private fun GrabOxTopBar(
 }
 
 @Composable
+private fun LanguageSlidingSwitch(
+    language: AppLanguage,
+    onSelectLanguage: (AppLanguage) -> Unit
+) {
+    val colors = LocalGrabOxColors.current
+    Box(
+        modifier = Modifier.heightIn(min = 48.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .width(96.dp)
+                .height(40.dp)
+                .clip(CircleShape)
+                .background(colors.surfaceMuted)
+                .padding(3.dp)
+        ) {
+            val segmentWidth = maxWidth / 2
+            val thumbOffset by animateDpAsState(
+                targetValue = segmentWidth * language.ordinal,
+                animationSpec = spring(
+                    dampingRatio = 0.88f,
+                    stiffness = Spring.StiffnessMediumLow
+                ),
+                label = "langSwitchSlide"
+            )
+
+            Box(
+                modifier = Modifier
+                    .offset(x = thumbOffset)
+                    .width(segmentWidth)
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .background(colors.accentPrimary)
+            )
+
+            Row(modifier = Modifier.fillMaxSize()) {
+                AppLanguage.entries.forEach { option ->
+                    val selected = language == option
+                    val interactionSource = remember { MutableInteractionSource() }
+                    val isPressed by interactionSource.collectIsPressedAsState()
+                    val pressAlpha by animateFloatAsState(
+                        targetValue = if (isPressed && !selected) 0.65f else 1f,
+                        animationSpec = tween(110),
+                        label = "langPressAlpha"
+                    )
+                    val textColor by animateColorAsState(
+                        targetValue = if (selected) colors.onAccent else colors.textSecondary,
+                        animationSpec = tween(180),
+                        label = "langText"
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(CircleShape)
+                            .clickable(
+                                interactionSource = interactionSource,
+                                indication = null,
+                                role = Role.Tab,
+                                onClick = { onSelectLanguage(option) }
+                            )
+                            .graphicsLayer { alpha = pressAlpha },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = option.label,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = textColor,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun BannerNotice(
-    message: String,
+    notice: EngineBannerNotice,
     isUpdating: Boolean,
     onDismiss: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
-    val isFailure = !isUpdating && message.startsWith("Gagal", ignoreCase = true)
+    val strings = LocalAppStrings.current
+    val message = strings.formatBannerNotice(notice)
+    val isFailure = !isUpdating && (notice is EngineBannerNotice.UpdateFailed || notice is EngineBannerNotice.StorageLow)
     val isSuccess = !isUpdating && !isFailure && (
-        message.contains("diperbarui", ignoreCase = true) ||
-            message.contains("terbaru", ignoreCase = true) ||
-            message.contains("selesai", ignoreCase = true)
+        notice is EngineBannerNotice.ComponentsUpdated || notice is EngineBannerNotice.PackageUpToDate
         )
 
     Surface(
@@ -869,7 +1148,7 @@ private fun BannerNotice(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
-                    contentDescription = "Tutup pemberitahuan",
+                    contentDescription = strings.closeNotificationDesc,
                     tint = colors.textSecondary
                 )
             }
@@ -887,6 +1166,7 @@ private fun UrlInputCard(
     onAnalyzeUrl: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     val clipboard = LocalClipboardManager.current
     val focusManager = LocalFocusManager.current
     val urlFocusRequester = remember { FocusRequester() }
@@ -919,7 +1199,7 @@ private fun UrlInputCard(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "Tautan Video",
+                text = strings.linkInputTitle,
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.textPrimary,
                 modifier = Modifier.semantics { heading() }
@@ -982,7 +1262,7 @@ private fun UrlInputCard(
                             ) {
                                 if (urlField.text.isEmpty()) {
                                     Text(
-                                        text = "Tempel tautan video atau musik",
+                                        text = strings.linkInputPlaceholder,
                                         style = inputTextStyle,
                                         color = colors.textSecondary,
                                         modifier = Modifier.padding(start = 2.dp)
@@ -1005,7 +1285,7 @@ private fun UrlInputCard(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
-                                contentDescription = "Bersihkan tautan",
+                                contentDescription = strings.clearLinkDesc,
                                 tint = colors.textSecondary
                             )
                         }
@@ -1020,7 +1300,7 @@ private fun UrlInputCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 TactileTintedButton(
-                    label = "Tempel",
+                    label = strings.pasteLabel,
                     iconRes = R.drawable.ic_paste,
                     onClick = {
                         val text = runCatching { clipboard.getText()?.text?.trim().orEmpty() }.getOrDefault("")
@@ -1034,7 +1314,7 @@ private fun UrlInputCard(
                 )
 
                 TactilePrimaryButton(
-                    label = if (isFetching) "Memeriksa..." else "Periksa",
+                    label = if (isFetching) strings.inspectingLabel else strings.inspectLabel,
                     enabled = urlField.text.isNotBlank() && !isFetching,
                     onClick = submitAnalyze,
                     leadingVector = Icons.Rounded.Search,
@@ -1139,8 +1419,9 @@ private fun PreviewStateContainer(
 @Composable
 private fun SupportedPlatformsStrip() {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     Text(
-        text = "Mendukung YouTube, Instagram, TikTok, X, Facebook, Pinterest, Dailymotion, dan Twitch",
+        text = strings.supportedPlatformsLine,
         style = MaterialTheme.typography.bodySmall,
         color = colors.textSecondary,
         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -1155,6 +1436,7 @@ private fun LoadingPreviewCard(
     onCancel: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     var elapsedMillis by remember(canonicalUrl, startedAtMillis) {
         mutableIntStateOf(((System.currentTimeMillis() - startedAtMillis).coerceAtLeast(0L)).toInt())
     }
@@ -1180,16 +1462,12 @@ private fun LoadingPreviewCard(
     }
     val remainingMax = (maxEstSec - elapsedSeconds).coerceAtLeast(1)
     val phaseStatus = when {
-        elapsedSeconds == 0 -> "Memverifikasi tautan..."
-        elapsedSeconds <= 2 -> "Mengambil metadata ${platform?.displayName ?: "media"}..."
-        elapsedSeconds <= maxEstSec -> "Menyiapkan opsi audio & video..."
-        else -> "Menunggu respons server sumber..."
+        elapsedSeconds == 0 -> strings.verifyingLink
+        elapsedSeconds <= 2 -> "${strings.fetchingMetadataPrefix} ${platform?.displayName ?: strings.mediaGenericWord}..."
+        elapsedSeconds <= maxEstSec -> strings.preparingAudioVideoOptions
+        else -> strings.waitingSourceServer
     }
-    val timingText = if (elapsedSeconds <= maxEstSec) {
-        "Sisa ±$remainingMax detik (${elapsedSeconds}d)"
-    } else {
-        "Menunggu respons server (${elapsedSeconds}d)"
-    }
+    val timingText = strings.formatLoadingEta(elapsedSeconds, remainingMax, elapsedSeconds <= maxEstSec)
 
     val expectedMidMs = ((minEstSec + maxEstSec) * 500f).coerceAtLeast(2500f)
     val rawProgress = (1.0 - exp(-elapsedMillis.toDouble() / expectedMidMs)).toFloat().coerceIn(0.08f, 0.92f)
@@ -1223,7 +1501,7 @@ private fun LoadingPreviewCard(
                     onClick = onCancel,
                     modifier = Modifier.heightIn(min = 48.dp)
                 ) {
-                    Text(text = "Batal", color = colors.accentPrimary)
+                    Text(text = strings.cancelLabel, color = colors.accentPrimary)
                 }
             }
             LinearProgressIndicator(
@@ -1260,6 +1538,7 @@ private fun ErrorPreviewCard(
     onClear: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     val isUrlGuide = code == GrabOxErrorCode.ERR_URL_INVALID
     val badgeBg = if (isUrlGuide) colors.accentTint else colors.errorContainer
     val badgeTint = if (isUrlGuide) colors.onAccentTint else colors.onError
@@ -1287,7 +1566,7 @@ private fun ErrorPreviewCard(
                 ) {
                     Icon(
                         imageVector = if (isUrlGuide) Icons.Rounded.Info else Icons.Rounded.Warning,
-                        contentDescription = if (isUrlGuide) "Panduan tautan" else "Kesalahan",
+                        contentDescription = if (isUrlGuide) strings.linkGuideIconDesc else strings.errorIconDesc,
                         tint = badgeTint,
                         modifier = Modifier.size(20.dp)
                     )
@@ -1297,13 +1576,13 @@ private fun ErrorPreviewCard(
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
-                        text = if (isUrlGuide) "Tautan belum dikenali" else "Gagal memuat media",
+                        text = if (isUrlGuide) strings.unrecognizedLinkTitle else strings.failedLoadMediaTitle,
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.textPrimary
                     )
                     Text(
                         text = if (isUrlGuide) {
-                            "Masukkan tautan yang valid dari YouTube, Instagram, TikTok, X, Facebook, Pinterest, Dailymotion, atau Twitch."
+                            strings.unrecognizedLinkDesc
                         } else {
                             message
                         },
@@ -1315,7 +1594,7 @@ private fun ErrorPreviewCard(
 
             if (isUrlGuide) {
                 TactileTintedButton(
-                    label = "Bersihkan Tautan",
+                    label = strings.clearLinkButton,
                     onClick = onClear,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1334,7 +1613,7 @@ private fun ErrorPreviewCard(
                             .heightIn(min = 48.dp)
                     ) {
                         Text(
-                            text = "Bersihkan",
+                            text = strings.clearLabel,
                             style = MaterialTheme.typography.labelLarge
                         )
                     }
@@ -1351,7 +1630,7 @@ private fun ErrorPreviewCard(
                             .heightIn(min = 48.dp)
                     ) {
                         Text(
-                            text = "Coba Lagi",
+                            text = strings.retryLabel,
                             style = MaterialTheme.typography.labelLarge
                         )
                     }
@@ -1390,6 +1669,7 @@ private fun ReadyPreviewCard(
     onStartDownload: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     val focusManager = LocalFocusManager.current
     val preview: MediaPreview = state.preview
     val activeClip = preview.carouselClips.getOrNull(preview.selectedClipIndex)
@@ -1528,7 +1808,7 @@ private fun ReadyPreviewCard(
                                         .data(activeThumb)
                                         .crossfade(220)
                                         .build(),
-                                    contentDescription = "Thumbnail $displayTitle",
+                                    contentDescription = "${strings.thumbnailDescPrefix} $displayTitle",
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
                                 )
@@ -1561,7 +1841,7 @@ private fun ReadyPreviewCard(
                                             modifier = Modifier.size(14.dp)
                                         )
                                         Text(
-                                            text = if (hasCustomThumbnail) "Cover Galeri ✓" else "Ganti Cover",
+                                            text = if (hasCustomThumbnail) strings.galleryCoverActiveBadge else strings.changeCoverLabel,
                                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                             color = colors.onAccent
                                         )
@@ -1577,7 +1857,7 @@ private fun ReadyPreviewCard(
                                             .clickable { onSelectCustomThumbnail(null) }
                                     ) {
                                         Text(
-                                            text = "Asli",
+                                            text = strings.originalLabel,
                                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                             color = colors.textPrimary,
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
@@ -1618,7 +1898,7 @@ private fun ReadyPreviewCard(
             if (preview.isCarousel) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Pilih Klip (${preview.carouselClips.size} video)",
+                        text = "${strings.chooseClipPrefix} (${preview.carouselClips.size} ${strings.videosWord})",
                         style = MaterialTheme.typography.labelLarge,
                         color = colors.textPrimary
                     )
@@ -1641,7 +1921,7 @@ private fun ReadyPreviewCard(
                             label = "clipFg"
                         )
                         Text(
-                            text = "Klip ${clipIdx + 1}",
+                            text = "${strings.clipWord} ${clipIdx + 1}",
                             style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                             color = clipColor,
                             maxLines = 1,
@@ -1694,7 +1974,7 @@ private fun ReadyPreviewCard(
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (appliedEditForFormat != null) {
                                 ActiveEditAppliedChip(
-                                    summary = appliedEditForFormat.buildSummaryLabel(resolvedDurationMs),
+                                    summary = appliedEditForFormat.buildSummaryLabel(resolvedDurationMs, strings),
                                     onEditAgain = { onSelectPreviewTab(PreviewSectionTab.EDIT) }
                                 )
                             }
@@ -1729,26 +2009,18 @@ private fun ReadyPreviewCard(
                                 ?.takeIf { it > 0 }
                                 ?: displayDuration
                             AnimatedContent(
-                                targetState = state.selectedAudioBitrate to effectiveAudioSecs,
+                                targetState = Triple(state.selectedAudioBitrate, effectiveAudioSecs, strings.language),
                                 transitionSpec = {
                                     fadeIn(tween(220)) togetherWith fadeOut(tween(150))
                                 },
                                 label = "usageNoteAnim"
-                            ) { (bitrate, durSeconds) ->
+                            ) { (bitrate, durSeconds, _) ->
                                 val usageText = if (durSeconds > 0) {
                                     val estimatedAudioBytes = durSeconds.toLong() * bitrate.kbps.toLong() * 125L
                                     val formattedEstimate = Formatter.formatShortFileSize(audioContext, estimatedAudioBytes)
-                                    val rateHint = bitrate.usageNote
-                                        .substringAfter("(", "")
-                                        .removeSuffix(")")
-                                        .takeIf { it.isNotBlank() }
-                                    if (rateHint != null) {
-                                        "Perkiraan ~$formattedEstimate ($rateHint)"
-                                    } else {
-                                        "Perkiraan ~$formattedEstimate"
-                                    }
+                                    strings.formatEstimateNote(formattedEstimate, bitrate)
                                 } else {
-                                    bitrate.usageNote
+                                    strings.usageNote(bitrate)
                                 }
                                 Text(
                                     text = usageText,
@@ -1763,13 +2035,13 @@ private fun ReadyPreviewCard(
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (appliedEditForFormat != null) {
                                 ActiveEditAppliedChip(
-                                    summary = appliedEditForFormat.buildSummaryLabel(resolvedDurationMs),
+                                    summary = appliedEditForFormat.buildSummaryLabel(resolvedDurationMs, strings),
                                     onEditAgain = { onSelectPreviewTab(PreviewSectionTab.EDIT) }
                                 )
                             }
                             if (availableQualities.isEmpty()) {
                                 Text(
-                                    text = "Tidak ada resolusi MP4 yang tersedia.",
+                                    text = strings.noMp4Resolution,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.onError
                                 )
@@ -1916,12 +2188,12 @@ private fun ReadyPreviewCard(
                     )
 
                     MetadataInputField(
-                        label = "Nama Berkas",
+                        label = strings.fileNameLabel,
                         value = customFileName,
-                        placeholder = "Masukkan nama berkas",
+                        placeholder = strings.fileNamePlaceholder,
                         isModified = customFileName.text != defaultBaseName,
-                        clearContentDescription = "Hapus nama berkas",
-                        caption = "Disimpan sebagai: $previewTargetFile",
+                        clearContentDescription = strings.clearFileNameDesc,
+                        caption = "${strings.savedAsPrefix} $previewTargetFile",
                         imeAction = ImeAction.Next,
                         onValueChange = onCustomFileNameChange,
                         onClear = onClearCustomFileName,
@@ -1930,11 +2202,11 @@ private fun ReadyPreviewCard(
                     )
 
                     MetadataInputField(
-                        label = "Artis atau Kreator",
+                        label = strings.artistCreatorLabel,
                         value = customCreator,
-                        placeholder = "Masukkan nama artis atau kreator",
+                        placeholder = strings.artistCreatorPlaceholder,
                         isModified = originalCreator.isNotBlank() && customCreator.text != originalCreator,
-                        clearContentDescription = "Hapus nama artis atau kreator",
+                        clearContentDescription = strings.clearArtistDesc,
                         imeAction = ImeAction.Done,
                         onValueChange = onCustomCreatorChange,
                         onClear = onClearCustomCreator,
@@ -1944,15 +2216,15 @@ private fun ReadyPreviewCard(
 
                     val ctaText = when (state.selectedFormat) {
                         OutputFormat.MP3 -> {
-                            val suffix = if (appliedEditForFormat != null) " (Edit)" else ""
-                            "Unduh MP3 · ${state.selectedAudioBitrate.label}$suffix"
+                            val suffix = if (appliedEditForFormat != null) " ${strings.editSuffix}" else ""
+                            "${strings.downloadMp3Prefix} · ${state.selectedAudioBitrate.label}$suffix"
                         }
                         OutputFormat.MP4 -> {
                             val resText = state.selectedVideoQuality?.let {
                                 if ((it.fps ?: 0) >= 50) "${it.height}p${it.fps}" else "${it.height}p"
-                            } ?: "Video"
-                            val suffix = if (appliedEditForFormat != null) " (Edit)" else ""
-                            "Unduh MP4 · $resText$suffix"
+                            } ?: strings.videoFallbackWord
+                            val suffix = if (appliedEditForFormat != null) " ${strings.editSuffix}" else ""
+                            "${strings.downloadMp4Prefix} · $resText$suffix"
                         }
                     }
 
@@ -1978,6 +2250,7 @@ private fun ActiveEditAppliedChip(
     onEditAgain: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     Surface(
         color = colors.accentTint,
         shape = RoundedCornerShape(12.dp),
@@ -1995,7 +2268,7 @@ private fun ActiveEditAppliedChip(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    text = "Edit Aktif",
+                    text = strings.editActiveChipTitle,
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                     color = colors.onAccentTint
                 )
@@ -2016,7 +2289,7 @@ private fun ActiveEditAppliedChip(
                     .clickable(onClick = onEditAgain)
             ) {
                 Text(
-                    text = "Ubah",
+                    text = strings.changeLabel,
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = colors.onAccent,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
@@ -2128,7 +2401,7 @@ private fun MetadataInputField(
                     modifier = Modifier.heightIn(min = 48.dp)
                 ) {
                     Text(
-                        text = "Gunakan asli",
+                        text = LocalAppStrings.current.useOriginalLabel,
                         style = MaterialTheme.typography.labelLarge,
                         color = colors.accentPrimary
                     )
@@ -2370,6 +2643,7 @@ private fun SlidingSectionToggle(
     onSelect: (PreviewSectionTab) -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
 
     BoxWithConstraints(
         modifier = Modifier
@@ -2406,21 +2680,21 @@ private fun SlidingSectionToggle(
 
         Row(modifier = Modifier.fillMaxSize()) {
             SegmentTabItem(
-                label = PreviewSectionTab.MP3.label,
+                label = strings.tabAudioMp3,
                 iconRes = R.drawable.ic_audio,
                 selected = selectedTab == PreviewSectionTab.MP3,
                 onClick = { onSelect(PreviewSectionTab.MP3) },
                 modifier = Modifier.weight(1f)
             )
             SegmentTabItem(
-                label = PreviewSectionTab.MP4.label,
+                label = strings.tabVideoMp4,
                 iconRes = R.drawable.ic_video,
                 selected = selectedTab == PreviewSectionTab.MP4,
                 onClick = { onSelect(PreviewSectionTab.MP4) },
                 modifier = Modifier.weight(1f)
             )
             SegmentTabItem(
-                label = PreviewSectionTab.EDIT.label,
+                label = strings.tabEdit,
                 iconRes = R.drawable.ic_edit,
                 selected = selectedTab == PreviewSectionTab.EDIT,
                 onClick = { onSelect(PreviewSectionTab.EDIT) },
@@ -2629,6 +2903,7 @@ private fun SimplifiedQueueHistoryCard(
     onInspectJob: (DownloadJob) -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     val scope = rememberCoroutineScope()
     var removingJobIds by remember { mutableStateOf(setOf<String>()) }
     var isClearingAll by remember { mutableStateOf(false) }
@@ -2656,7 +2931,7 @@ private fun SimplifiedQueueHistoryCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Unduhan",
+                    text = strings.downloadsTitle,
                     style = MaterialTheme.typography.titleMedium,
                     color = colors.textPrimary,
                     modifier = Modifier.semantics { heading() }
@@ -2668,7 +2943,7 @@ private fun SimplifiedQueueHistoryCard(
                     exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.9f, animationSpec = tween(150))
                 ) {
                     Text(
-                        text = "Hapus Semua",
+                        text = strings.clearAllLabel,
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = colors.onError,
                         modifier = Modifier
@@ -2718,14 +2993,14 @@ private fun SimplifiedQueueHistoryCard(
                         )
                     }
                     Text(
-                        text = "Tidak ada histori unduhan",
+                        text = strings.emptyHistoryTitle,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = colors.textPrimary,
                         textAlign = TextAlign.Center
                     )
                     Text(
-                        text = "Riwayat lagu MP3 dan video MP4 yang diunduh akan tampil di sini.",
+                        text = strings.emptyHistorySubtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary,
                         textAlign = TextAlign.Center
@@ -2791,6 +3066,7 @@ private fun CompactJobRow(
     onInspect: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     val context = LocalContext.current
 
     Row(
@@ -2822,13 +3098,13 @@ private fun CompactJobRow(
             when (job.status) {
                 JobStatus.COMPLETED -> Icon(
                     imageVector = Icons.Rounded.CheckCircle,
-                    contentDescription = "Selesai",
+                    contentDescription = strings.completedLabel,
                     tint = badgeTint,
                     modifier = Modifier.size(20.dp)
                 )
                 JobStatus.FAILED -> Icon(
                     imageVector = Icons.Rounded.Warning,
-                    contentDescription = "Gagal",
+                    contentDescription = strings.failedLabel,
                     tint = badgeTint,
                     modifier = Modifier.size(20.dp)
                 )
@@ -2859,7 +3135,7 @@ private fun CompactJobRow(
             when {
                 !job.status.isTerminal -> {
                     Text(
-                        text = "${job.outputFormat.extension.uppercase()} ${job.qualityLabel} · ${job.statusDetail}",
+                        text = "${job.outputFormat.extension.uppercase()} ${strings.formatQualityLabel(job.qualityLabel)} · ${strings.formatJobStatusDetail(job)}",
                         style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                         color = colors.textSecondary,
                         maxLines = 1,
@@ -2892,7 +3168,7 @@ private fun CompactJobRow(
                         " · ${Formatter.formatShortFileSize(context, it)}"
                     }.orEmpty()
                     Text(
-                        text = "$creatorPrefix${job.outputFormat.extension.uppercase()} ${job.qualityLabel}$sizeText",
+                        text = "$creatorPrefix${job.outputFormat.extension.uppercase()} ${strings.formatQualityLabel(job.qualityLabel)}$sizeText",
                         style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                         color = colors.textSecondary,
                         maxLines = 1,
@@ -2901,7 +3177,7 @@ private fun CompactJobRow(
                 }
                 job.status == JobStatus.FAILED -> {
                     Text(
-                        text = job.errorMessage ?: "Unduhan gagal",
+                        text = job.errorMessage ?: strings.downloadFailedDefault,
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.onError,
                         maxLines = 2,
@@ -2910,7 +3186,7 @@ private fun CompactJobRow(
                 }
                 else -> {
                     Text(
-                        text = "${job.outputFormat.extension.uppercase()} · Dibatalkan",
+                        text = "${job.outputFormat.extension.uppercase()} · ${strings.cancelledLabel}",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary
                     )
@@ -2929,7 +3205,7 @@ private fun CompactJobRow(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
-                            contentDescription = "Batalkan ${job.title}",
+                            contentDescription = "${strings.cancelJobDescPrefix} ${job.title}",
                             tint = colors.onError
                         )
                     }
@@ -2943,7 +3219,7 @@ private fun CompactJobRow(
                     ) {
                         Icon(
                             painter = painterResource(id = R.drawable.ic_open_external),
-                            contentDescription = "Buka ${job.title}",
+                            contentDescription = "${strings.openJobDescPrefix} ${job.title}",
                             tint = colors.accentPrimary,
                             modifier = Modifier.size(20.dp)
                         )
@@ -2956,7 +3232,7 @@ private fun CompactJobRow(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Delete,
-                            contentDescription = "Hapus ${job.title}",
+                            contentDescription = "${strings.removeJobDescPrefix} ${job.title}",
                             tint = colors.textSecondary,
                             modifier = Modifier.size(20.dp)
                         )
@@ -2971,7 +3247,7 @@ private fun CompactJobRow(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Coba lagi ${job.title}",
+                            contentDescription = "${strings.retryJobDescPrefix} ${job.title}",
                             tint = colors.accentPrimary
                         )
                     }
@@ -2983,7 +3259,7 @@ private fun CompactJobRow(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Delete,
-                            contentDescription = "Hapus ${job.title}",
+                            contentDescription = "${strings.removeJobDescPrefix} ${job.title}",
                             tint = colors.textSecondary,
                             modifier = Modifier.size(20.dp)
                         )
@@ -3003,6 +3279,7 @@ private fun DownloadJobDetailOverlay(
     onRetryJob: (DownloadJob) -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     val context = LocalContext.current
     var latestJob by remember { mutableStateOf(job) }
     if (job != null) {
@@ -3079,7 +3356,7 @@ private fun DownloadJobDetailOverlay(
                             shape = CircleShape
                         ) {
                             Text(
-                                text = "${current.platform.displayName} · ${current.status.label}",
+                                text = "${current.platform.displayName} · ${strings.statusLabel(current.status)}",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = statusFg,
@@ -3094,7 +3371,7 @@ private fun DownloadJobDetailOverlay(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
-                                contentDescription = "Tutup detail unduhan",
+                                contentDescription = strings.closeDetailDesc,
                                 tint = colors.textSecondary
                             )
                         }
@@ -3119,8 +3396,7 @@ private fun DownloadJobDetailOverlay(
                             extension = current.outputFormat.extension
                         )
                     }
-                    val dateFormat = remember { SimpleDateFormat("dd MMM yyyy, HH:mm", Locale("id", "ID")) }
-                    val timeText = dateFormat.format(Date(current.completedAtMillis ?: current.createdAtMillis))
+                    val timeText = strings.formatTimestamp(current.completedAtMillis ?: current.createdAtMillis)
                     val sizeText = current.fileSizeBytes?.let { Formatter.formatShortFileSize(context, it) } ?: "-"
                     val locationText = current.outputDisplayLocation ?: when (current.outputFormat) {
                         OutputFormat.MP3 -> "Music/GrabOx/$defaultFile"
@@ -3136,20 +3412,20 @@ private fun DownloadJobDetailOverlay(
                             modifier = Modifier.padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            DetailInfoRow(label = "Artis / Kreator", value = current.creator.ifBlank { "-" })
+                            DetailInfoRow(label = strings.creatorDetailLabel, value = current.creator.ifBlank { "-" })
                             HorizontalDivider(thickness = 0.5.dp, color = colors.divider)
                             DetailInfoRow(
-                                label = "Format & Kualitas",
-                                value = "${current.outputFormat.extension.uppercase()} · ${current.qualityLabel}"
+                                label = strings.formatQualityDetailLabel,
+                                value = "${current.outputFormat.extension.uppercase()} · ${strings.formatQualityLabel(current.qualityLabel)}"
                             )
                             HorizontalDivider(thickness = 0.5.dp, color = colors.divider)
-                            DetailInfoRow(label = "Nama Berkas", value = defaultFile)
+                            DetailInfoRow(label = strings.fileNameDetailLabel, value = defaultFile)
                             HorizontalDivider(thickness = 0.5.dp, color = colors.divider)
-                            DetailInfoRow(label = "Ukuran", value = sizeText)
+                            DetailInfoRow(label = strings.sizeDetailLabel, value = sizeText)
                             HorizontalDivider(thickness = 0.5.dp, color = colors.divider)
-                            DetailInfoRow(label = "Lokasi", value = locationText)
+                            DetailInfoRow(label = strings.locationDetailLabel, value = locationText)
                             HorizontalDivider(thickness = 0.5.dp, color = colors.divider)
-                            DetailInfoRow(label = "Waktu", value = timeText)
+                            DetailInfoRow(label = strings.timeDetailLabel, value = timeText)
                         }
                     }
 
@@ -3181,14 +3457,14 @@ private fun DownloadJobDetailOverlay(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         TactileTintedButton(
-                            label = "Tutup",
+                            label = strings.closeButton,
                             onClick = onDismiss,
                             modifier = Modifier.weight(1f)
                         )
                         when {
                             current.status == JobStatus.COMPLETED && !current.outputUriString.isNullOrBlank() -> {
                                 TactilePrimaryButton(
-                                    label = "Buka Berkas",
+                                    label = strings.openFileButton,
                                     enabled = true,
                                     onClick = { onOpenMedia(current) },
                                     modifier = Modifier.weight(1f)
@@ -3196,7 +3472,7 @@ private fun DownloadJobDetailOverlay(
                             }
                             current.status == JobStatus.FAILED || current.status == JobStatus.CANCELLED -> {
                                 TactilePrimaryButton(
-                                    label = "Coba Lagi",
+                                    label = strings.retryLabel,
                                     enabled = true,
                                     onClick = { onRetryJob(current) },
                                     modifier = Modifier.weight(1f)
@@ -3296,3 +3572,6 @@ private fun formatDuration(totalSeconds: Int): String {
         String.format(Locale.US, "%02d:%02d", minutes, seconds)
     }
 }
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private fun bundledMedia3Version(): String = MediaLibraryInfo.VERSION

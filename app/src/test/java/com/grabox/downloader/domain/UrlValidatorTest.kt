@@ -154,4 +154,18 @@ class UrlValidatorTest {
             UrlValidator.validateAndNormalize("https://www.twitch.tv/riotgames/v/6528877?t=5m10s")
         )
     }
+
+    @Test
+    fun `returns localized english validation errors when ENG language is selected`() {
+        val stories = UrlValidator.validateAndNormalize(
+            "https://www.instagram.com/stories/creator/33445566/",
+            AppLanguage.ENG
+        ) as UrlValidationResult.Invalid
+        assertTrue(stories.message.contains("Instagram Stories", ignoreCase = true))
+        assertTrue(stories.message.contains("not supported", ignoreCase = true))
+
+        val invalid = UrlValidator.validateAndNormalize("https://example.com/video", AppLanguage.ENG)
+            as UrlValidationResult.Invalid
+        assertTrue(invalid.message.contains("Unrecognized link", ignoreCase = true))
+    }
 }

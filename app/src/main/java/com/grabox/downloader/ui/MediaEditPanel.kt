@@ -97,11 +97,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.grabox.downloader.R
+import com.grabox.downloader.domain.LocalAppStrings
 import com.grabox.downloader.domain.MediaEditConfig
 import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.WaveformState
 import com.grabox.downloader.domain.formatEditTimestamp
-import com.grabox.downloader.domain.formatFadeSeconds
 import com.grabox.downloader.ui.theme.LocalGrabOxColors
 import java.util.Locale
 import kotlin.math.abs
@@ -130,6 +130,7 @@ fun EditSectionPanel(
     onCompleteEdit: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     val isDark = colors.background.luminance() < 0.5f
     val studioContainerBg = if (isDark) Color(0xFF191B23) else Color(0xFFF6F8FC)
     val studioContainerBorder = if (isDark) Color(0xFF2D313E) else Color(0xFFDCE3EF)
@@ -142,7 +143,7 @@ fun EditSectionPanel(
             )
             if (selectedTarget == null) {
                 Text(
-                    text = "Pilih Edit MP3 atau Edit MP4 untuk membuka pemutar preview, pemangkas klip, fade, volume, dan ganti cover galeri.",
+                    text = strings.editTargetHint,
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.textSecondary
                 )
@@ -213,7 +214,7 @@ fun EditSectionPanel(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = if (mode == OutputFormat.MP3) "Pangkas Audio" else "Pangkas Video",
+                                        text = if (mode == OutputFormat.MP3) strings.trimAudioTitle else strings.trimVideoTitle,
                                         style = MaterialTheme.typography.labelLarge,
                                         color = colors.textPrimary
                                     )
@@ -230,7 +231,7 @@ fun EditSectionPanel(
                                         ) {
                                             Icon(
                                                 painter = painterResource(id = R.drawable.ic_skip_previous),
-                                                contentDescription = "Ke awal klip",
+                                                contentDescription = strings.skipToClipStartDesc,
                                                 tint = colors.accentPrimary,
                                                 modifier = Modifier.size(22.dp)
                                             )
@@ -253,14 +254,14 @@ fun EditSectionPanel(
                                                 if (playing) {
                                                     Icon(
                                                         painter = painterResource(id = R.drawable.ic_pause),
-                                                        contentDescription = "Jeda",
+                                                        contentDescription = strings.pauseLabel,
                                                         tint = colors.accentPrimary,
                                                         modifier = Modifier.size(22.dp)
                                                     )
                                                 } else {
                                                     Icon(
                                                         imageVector = Icons.Rounded.PlayArrow,
-                                                        contentDescription = "Putar klip",
+                                                        contentDescription = strings.playClipDesc,
                                                         tint = colors.accentPrimary,
                                                         modifier = Modifier.size(26.dp)
                                                     )
@@ -283,7 +284,7 @@ fun EditSectionPanel(
                                     )
                                     if (waveformState is WaveformState.Ready && !waveformState.hasAudio) {
                                         Text(
-                                            text = "Media ini tidak memiliki trek audio.",
+                                            text = strings.noAudioTrackNotice,
                                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                                             color = colors.textSecondary
                                         )
@@ -295,7 +296,7 @@ fun EditSectionPanel(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         TrimBoundaryStepperColumn(
-                                            label = "Mulai",
+                                            label = strings.startLabel,
                                             timeText = formatEditTimestamp(norm.trimStartMs),
                                             canDecrease = norm.trimStartMs > 0L,
                                             canIncrease = norm.trimStartMs < (norm.trimEndMs - MediaEditConfig.MIN_TRIM_MS).coerceAtLeast(0L),
@@ -328,7 +329,7 @@ fun EditSectionPanel(
                                                     .padding(horizontal = 10.dp, vertical = 6.dp)
                                             ) {
                                                 Text(
-                                                    text = "Durasi",
+                                                    text = strings.durationLabel,
                                                     style = MaterialTheme.typography.labelSmall.copy(
                                                         fontSize = 10.sp,
                                                         fontWeight = FontWeight.Medium
@@ -350,7 +351,7 @@ fun EditSectionPanel(
                                         }
 
                                         TrimBoundaryStepperColumn(
-                                            label = "Akhir",
+                                            label = strings.endLabel,
                                             timeText = formatEditTimestamp(norm.trimEndMs),
                                             canDecrease = norm.trimEndMs > (norm.trimStartMs + MediaEditConfig.MIN_TRIM_MS).coerceAtMost(totalDurationMs),
                                             canIncrease = norm.trimEndMs < totalDurationMs,
@@ -373,7 +374,7 @@ fun EditSectionPanel(
                                     }
                                 } else {
                                     Text(
-                                        text = "Durasi total akan terdeteksi otomatis saat preview dimuat.",
+                                        text = strings.autoDurationHint,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = colors.textSecondary
                                     )
@@ -386,13 +387,13 @@ fun EditSectionPanel(
                         // Fade In & Fade Out compact Pill Sliders (0..10s integer, full-width slim track)
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = "Fade Audio (Masuk & Keluar)",
+                                text = strings.fadeAudioTitle,
                                 style = MaterialTheme.typography.labelLarge,
                                 color = colors.textPrimary
                             )
                             PillSliderControlRow(
-                                label = "Fade In (Awal)",
-                                displayValue = formatFadeSeconds(norm.fadeInSeconds),
+                                label = strings.fadeInLabel,
+                                displayValue = strings.formatFadeSeconds(norm.fadeInSeconds),
                                 isHighlighted = norm.fadeInSeconds > 0,
                                 value = norm.fadeInSeconds,
                                 maxValue = maxFadeSec,
@@ -404,8 +405,8 @@ fun EditSectionPanel(
                                 }
                             )
                             PillSliderControlRow(
-                                label = "Fade Out (Akhir)",
-                                displayValue = formatFadeSeconds(norm.fadeOutSeconds),
+                                label = strings.fadeOutLabel,
+                                displayValue = strings.formatFadeSeconds(norm.fadeOutSeconds),
                                 isHighlighted = norm.fadeOutSeconds > 0,
                                 value = norm.fadeOutSeconds,
                                 maxValue = maxFadeSec,
@@ -428,7 +429,7 @@ fun EditSectionPanel(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "Volume Audio",
+                                    text = strings.volumeAudioTitle,
                                     style = MaterialTheme.typography.labelLarge,
                                     color = colors.textPrimary
                                 )
@@ -486,7 +487,7 @@ fun EditSectionPanel(
                             )
 
                             Text(
-                                text = "Bawaan 100%. Naik hingga 200% dengan limiter 32-bit float agar suara lantang tanpa menurunkan kualitas.",
+                                text = strings.volumeBoostHint,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.textPrimary.copy(alpha = 0.72f)
                             )
@@ -511,7 +512,7 @@ fun EditSectionPanel(
                                 if (activeThumbnailModel != null) {
                                     AsyncImage(
                                         model = activeThumbnailModel,
-                                        contentDescription = "Pratinjau Cover",
+                                        contentDescription = strings.coverPreviewDesc,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize()
                                     )
@@ -530,12 +531,12 @@ fun EditSectionPanel(
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 Text(
-                                    text = "Cover / Thumbnail",
+                                    text = strings.coverThumbnailTitle,
                                     style = MaterialTheme.typography.labelLarge,
                                     color = colors.textPrimary
                                 )
                                 Text(
-                                    text = if (hasCustomThumbnail) "Gambar galeri kustom aktif" else "Mengikuti thumbnail asli",
+                                    text = if (hasCustomThumbnail) strings.customGalleryCoverSubtitle else strings.originalThumbnailSubtitle,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (hasCustomThumbnail) colors.accentPrimary else colors.textPrimary.copy(alpha = 0.72f),
                                     maxLines = 1,
@@ -556,7 +557,7 @@ fun EditSectionPanel(
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(
                                             imageVector = Icons.Rounded.Close,
-                                            contentDescription = "Kembalikan thumbnail asli",
+                                            contentDescription = strings.restoreOriginalThumbDesc,
                                             tint = colors.textSecondary,
                                             modifier = Modifier.size(16.dp)
                                         )
@@ -584,7 +585,7 @@ fun EditSectionPanel(
                                         modifier = Modifier.size(15.dp)
                                     )
                                     Text(
-                                        text = if (hasCustomThumbnail) "Ganti" else "Pilih Galeri",
+                                        text = if (hasCustomThumbnail) strings.replaceLabel else strings.pickGalleryLabel,
                                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                                         color = colors.onAccentTint
                                     )
@@ -619,7 +620,7 @@ fun EditSectionPanel(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Reset",
+                            text = strings.resetLabel,
                             style = MaterialTheme.typography.labelLarge,
                             maxLines = 1
                         )
@@ -644,7 +645,7 @@ fun EditSectionPanel(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Selesai · Lanjut ${activeMode.extension.uppercase()}",
+                            text = "${strings.doneContinuePrefix} ${activeMode.extension.uppercase()}",
                             style = MaterialTheme.typography.labelLarge,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -718,6 +719,7 @@ private fun AnimatedValueReadoutChip(
     minChipWidth: Dp = 0.dp
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     val isDark = colors.background.luminance() < 0.5f
     val chipBg = when {
         filledAccent -> colors.accentPrimary
@@ -779,6 +781,7 @@ private fun GrabOxPillSlider(
     onFractionChange: (Float) -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     val isDark = colors.background.luminance() < 0.5f
     var isDragging by remember { mutableStateOf(false) }
 
@@ -1032,6 +1035,7 @@ private fun InteractiveMediaTrimmerBar(
     onSeekTo: (Long) -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     val isDark = colors.background.luminance() < 0.5f
     val inactiveBarColor = if (isDark) Color.White.copy(alpha = 0.25f) else colors.textSecondary.copy(alpha = 0.30f)
     val videoBaseBarColor = if (isDark) Color.White.copy(alpha = 0.14f) else colors.divider.copy(alpha = 0.50f)

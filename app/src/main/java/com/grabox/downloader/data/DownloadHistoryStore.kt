@@ -1,6 +1,7 @@
 package com.grabox.downloader.data
 
 import android.content.Context
+import com.grabox.downloader.domain.AppLanguage
 import com.grabox.downloader.domain.AudioBitrate
 import com.grabox.downloader.domain.DownloadJob
 import com.grabox.downloader.domain.GrabOxErrorCode
@@ -23,6 +24,16 @@ class DownloadHistoryStore(context: Context) {
 
     fun saveDarkModePreference(isDark: Boolean) {
         prefs.edit().putBoolean(KEY_DARK_MODE, isDark).apply()
+    }
+
+    fun loadLanguagePreference(): AppLanguage {
+        val raw = prefs.getString(KEY_LANGUAGE, AppLanguage.ID.name)
+        return runCatching { AppLanguage.valueOf(raw ?: AppLanguage.ID.name) }
+            .getOrDefault(AppLanguage.ID)
+    }
+
+    fun saveLanguagePreference(language: AppLanguage) {
+        prefs.edit().putString(KEY_LANGUAGE, language.name).apply()
     }
 
     fun loadHistory(): List<DownloadJob> {
@@ -151,6 +162,7 @@ class DownloadHistoryStore(context: Context) {
 
     private companion object {
         const val KEY_DARK_MODE = "pref_dark_mode"
+        const val KEY_LANGUAGE = "pref_app_language"
         const val KEY_HISTORY = "pref_download_history"
     }
 }

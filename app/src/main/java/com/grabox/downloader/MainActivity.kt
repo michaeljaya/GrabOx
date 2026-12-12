@@ -18,6 +18,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -28,6 +29,8 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import com.grabox.downloader.domain.LocalAppStrings
+import com.grabox.downloader.domain.grabOxStringsFor
 import com.grabox.downloader.ui.GrabOxScreen
 import com.grabox.downloader.ui.GrabOxSplashOverlay
 import com.grabox.downloader.ui.GrabOxViewModel
@@ -113,8 +116,9 @@ class MainActivity : ComponentActivity() {
             }
 
             GrabOxTheme(darkTheme = state.isDarkTheme) {
-                Box(modifier = Modifier.fillMaxSize()) {
-                    GrabOxScreen(
+                CompositionLocalProvider(LocalAppStrings provides grabOxStringsFor(state.language)) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        GrabOxScreen(
                         state = state,
                         urlField = viewModel.urlInputField,
                         customFileName = viewModel.customFileNameField,
@@ -150,17 +154,19 @@ class MainActivity : ComponentActivity() {
                         onClearHistory = viewModel::clearAllHistory,
                         onOpenMedia = { job -> viewModel.openDownloadedMedia(this@MainActivity, job) },
                         onToggleTheme = viewModel::onToggleTheme,
+                        onSelectLanguage = viewModel::onSelectLanguage,
                         onUpdateEngine = viewModel::updateExtractorEngine,
                         onRefreshUpdateStatus = viewModel::refreshUpdateStatus,
                         onDismissBanner = viewModel::dismissBanner
                     )
 
-                    AnimatedVisibility(
-                        visible = showSplash,
-                        enter = fadeIn(tween(120)),
-                        exit = fadeOut(tween(320))
-                    ) {
-                        GrabOxSplashOverlay(onFinished = { showSplash = false })
+                        AnimatedVisibility(
+                            visible = showSplash,
+                            enter = fadeIn(tween(120)),
+                            exit = fadeOut(tween(320))
+                        ) {
+                            GrabOxSplashOverlay(onFinished = { showSplash = false })
+                        }
                     }
                 }
             }

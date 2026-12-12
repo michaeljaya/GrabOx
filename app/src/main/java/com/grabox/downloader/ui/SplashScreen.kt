@@ -27,6 +27,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.grabox.downloader.R
+import com.grabox.downloader.domain.LocalAppStrings
 import com.grabox.downloader.ui.theme.LocalGrabOxColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -92,7 +93,7 @@ fun GrabOxSplashOverlay(
         ) {
             Image(
                 painter = painterResource(id = R.drawable.ic_box_logo),
-                contentDescription = "Logo GrabOx",
+                contentDescription = LocalAppStrings.current.splashLogoDesc,
                 modifier = Modifier.size(64.dp)
             )
             Text(

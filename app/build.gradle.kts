@@ -15,14 +15,14 @@ val keystoreProperties = Properties().apply {
 
 android {
     namespace = "com.grabox.downloader"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.grabox.downloader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "2.1.4"
+        versionCode = 13
+        versionName = "2.1.5"
         resourceConfigurations += listOf("in", "id", "en")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

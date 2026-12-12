@@ -3,9 +3,14 @@ package com.grabox.downloader.data
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import androidx.annotation.OptIn
+import androidx.media3.common.MediaLibraryInfo
+import androidx.media3.common.util.UnstableApi
+import com.grabox.downloader.domain.AppLanguage
 import com.grabox.downloader.domain.AppReleaseChecker
 import com.grabox.downloader.domain.CarouselClip
 import com.grabox.downloader.domain.DownloadJob
+import com.grabox.downloader.domain.EngineComponentVersion
 import com.grabox.downloader.domain.EngineStatusInfo
 import com.grabox.downloader.domain.JobStatus
 import com.grabox.downloader.domain.MediaEditConfig
@@ -16,6 +21,7 @@ import com.grabox.downloader.domain.PlatformSource
 import com.grabox.downloader.domain.UrlValidationResult
 import com.grabox.downloader.domain.UrlValidator
 import com.grabox.downloader.domain.VideoQualityOption
+import com.grabox.downloader.domain.grabOxStringsFor
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -58,11 +64,18 @@ class YoutubeDlMediaEngine(
     private val activeMetaProcessId = AtomicReference<String?>(null)
     private val activeFfmpegProcesses = ConcurrentHashMap<String, Process>()
     private val cachedEngineStatus = AtomicReference(EngineStatusInfo())
+    private val sessionUpdatedComponents = ConcurrentHashMap<String, EngineComponentVersion>()
+    @Volatile
+    private var activeLanguage: AppLanguage = AppLanguage.ID
+
+    override fun setLanguage(language: AppLanguage) {
+        activeLanguage = language
+    }
 
     override suspend fun ensureInitialized(): Result<Unit> = withContext(Dispatchers.IO) {
         if (initialized.get() && areNativePackagesPresent()) {
             if (cachedEngineStatus.get().ffmpegVersion == null) {
-                refreshEngineStatusSnapshot()
+                refreshEngineStatusSnapshot(trackVersionChanges = true)
             }
             return@withContext Result.success(Unit)
         }
@@ -74,7 +87,7 @@ class YoutubeDlMediaEngine(
                 repairMissingYtdlpLocked()
                 initialized.set(true)
             }
-            refreshEngineStatusSnapshot()
+            refreshEngineStatusSnapshot(trackVersionChanges = true)
             Unit
         }
     }
@@ -264,7 +277,8 @@ class YoutubeDlMediaEngine(
                             (System.currentTimeMillis() - file.lastModified()) < INFO_CACHE_MAX_AGE_MS
                     }
 
-                onProgress(0f, JobStatus.DOWNLOADING, "Memulai unduhan dari ${job.platform.displayName}...")
+                val str = grabOxStringsFor(activeLanguage)
+                onProgress(0f, JobStatus.DOWNLOADING, "${str.statusDownloadStartPrefix} ${job.platform.displayName}...")
 
                 var lastError: Throwable? = null
                 var succeeded = false
@@ -296,7 +310,7 @@ class YoutubeDlMediaEngine(
                     checkNotCancelled(job.id)
                     cachedInfoFile?.delete()
                     cleanWorkDirExcept(workDir)
-                    onProgress(0f, JobStatus.FETCHING_STREAM, "Menyegarkan tautan stream...")
+                    onProgress(0f, JobStatus.FETCHING_STREAM, grabOxStringsFor(activeLanguage).statusRefreshingStream)
                     val stage2Request = buildDownloadRequest(
                         job = job,
                         outTemplate = outTemplate,
@@ -322,10 +336,11 @@ class YoutubeDlMediaEngine(
                 if (!succeeded) {
                     checkNotCancelled(job.id)
                     cleanWorkDirExcept(workDir)
+                    val str = grabOxStringsFor(activeLanguage)
                     onProgress(
                         0f,
                         JobStatus.DOWNLOADING,
-                        if (job.outputFormat == OutputFormat.MP3) "Mencoba jalur cadangan MP3..." else "Mencoba jalur cadangan video..."
+                        if (job.outputFormat == OutputFormat.MP3) str.statusFallbackMp3 else str.statusFallbackVideo
                     )
                     val stage3Request = buildDownloadRequest(
                         job = job,
@@ -453,10 +468,15 @@ class YoutubeDlMediaEngine(
                 if (!needsTrim && !needsAudioFx && inputFile.extension.equals("mp3", ignoreCase = true)) {
                     return inputFile
                 }
+                val str = grabOxStringsFor(activeLanguage)
                 onProgress(
                     99f,
                     JobStatus.PROCESSING_FFMPEG,
-                    "Memangkas & memproses audio MP3 ($audioKbps kbps)..."
+                    if (activeLanguage == AppLanguage.ENG) {
+                        "Trimming & processing MP3 audio ($audioKbps kbps)..."
+                    } else {
+                        "Memangkas & memproses audio MP3 ($audioKbps kbps)..."
+                    }
                 )
                 val outMp3 = File(workDir, "edited_${System.currentTimeMillis()}.mp3")
                 val cmd = buildAudioEditCommand(
@@ -482,7 +502,11 @@ class YoutubeDlMediaEngine(
                 onProgress(
                     99f,
                     JobStatus.PROCESSING_FFMPEG,
-                    "Memangkas & memproses video MP4..."
+                    if (activeLanguage == AppLanguage.ENG) {
+                        "Trimming & processing MP4 video..."
+                    } else {
+                        "Memangkas & memproses video MP4..."
+                    }
                 )
                 var currentFile = inputFile
                 if (needsTrim) {
@@ -1086,19 +1110,25 @@ class YoutubeDlMediaEngine(
                     cleanLine.contains("[Metadata]") ||
                     cleanLine.contains("[ThumbnailsConvertor]")
 
+                val str = grabOxStringsFor(activeLanguage)
                 if (isPostProcessing) {
                     val detail = when (job.outputFormat) {
-                        OutputFormat.MP3 -> "Mengonversi MP3 (${job.qualityLabel})..."
-                        OutputFormat.MP4 -> "Menggabungkan video MP4..."
+                        OutputFormat.MP3 -> if (activeLanguage == AppLanguage.ENG) {
+                            "Converting MP3 (${job.qualityLabel})..."
+                        } else {
+                            "Mengonversi MP3 (${job.qualityLabel})..."
+                        }
+                        OutputFormat.MP4 -> str.statusMergingMp4
                     }
                     onProgress(99f, JobStatus.PROCESSING_FFMPEG, detail)
                 } else {
                     val pct = if (progress >= 0f) progress.coerceIn(0f, 99f) else 0f
-                    val etaText = if (etaSeconds > 0L) " • ${etaSeconds}d" else ""
+                    val unit = if (activeLanguage == AppLanguage.ENG) "s" else "d"
+                    val etaText = if (etaSeconds > 0L) " • ${etaSeconds}$unit" else ""
                     onProgress(
                         pct,
                         JobStatus.DOWNLOADING,
-                        String.format(Locale.US, "Mengunduh %.0f%%%s", pct, etaText)
+                        String.format(Locale.US, "${str.statusDownloadingPrefix} %.0f%%%s", pct, etaText)
                     )
                 }
             }
@@ -1130,6 +1160,7 @@ class YoutubeDlMediaEngine(
     override suspend fun updateExtractor(): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             ensureInitialized().getOrThrow()
+            sessionUpdatedComponents.clear()
             val ytdlpStatus = engineLock.write {
                 repairMissingNativePackagesLocked()
                 YoutubeDL.getInstance().updateYoutubeDL(
@@ -1137,37 +1168,32 @@ class YoutubeDlMediaEngine(
                     YoutubeDL.UpdateChannel._STABLE
                 )
             }
-            val upstreamBundle = checkStableUpstreamNativeBundleVersion()
+            val (upstreamBundle, upstreamMedia3) = checkStableUpstreamComponentVersions()
             markAutoUpdateChecked()
-            val snapshot = refreshEngineStatusSnapshot(upstreamBundle)
-            val ytdlpVer = snapshot.ytDlpVersion?.let { "v$it" } ?: "terbaru"
-            val ffmpegVer = snapshot.ffmpegVersion?.let { "FFmpeg v$it" } ?: "FFmpeg"
-            val otherVer = listOfNotNull(
-                snapshot.pythonVersion?.let { "Python $it" },
-                snapshot.quickJsVersion?.let { "QuickJS $it" }
-            ).joinToString(" · ")
-            val runtimeNote = listOf(ffmpegVer, otherVer).filter { it.isNotBlank() }.joinToString(" · ")
-            when {
-                ytdlpStatus == YoutubeDL.UpdateStatus.DONE ->
-                    "Engine diperbarui ke rilis stabil: yt-dlp $ytdlpVer · $runtimeNote."
-                snapshot.hasNewerUpstreamBundle && upstreamBundle != null ->
-                    "yt-dlp $ytdlpVer & $runtimeNote aktif. Bundel FFmpeg v$upstreamBundle tersedia di rilis APK terbaru."
-                else ->
-                    "Semua engine di rilis stabil terbaru: yt-dlp $ytdlpVer · $runtimeNote."
+            val snapshot = refreshEngineStatusSnapshot(
+                upstreamBundle = upstreamBundle,
+                upstreamMedia3 = upstreamMedia3,
+                ytdlpOtaUpdated = ytdlpStatus == YoutubeDL.UpdateStatus.DONE,
+                trackVersionChanges = true
+            )
+            if (snapshot.updatedComponents.isNotEmpty()) {
+                snapshot.updatedComponents.joinToString(", ") { "${it.displayName} v${it.version}" }
+            } else {
+                snapshot.compactSummaryLabel()
             }
         }
     }
 
     override suspend fun autoUpdateStableIfNeeded(): Result<Boolean> = withContext(Dispatchers.IO) {
         if (autoUpdateAttempted.get()) {
-            return@withContext Result.success(false)
+            return@withContext Result.success(cachedEngineStatus.get().updatedComponents.isNotEmpty())
         }
         val prefs = appContext.getSharedPreferences(ENGINE_PREFS, Context.MODE_PRIVATE)
         val lastCheck = prefs.getLong(KEY_LAST_AUTO_UPDATE_MS, 0L)
         if ((System.currentTimeMillis() - lastCheck) < AUTO_UPDATE_INTERVAL_MS) {
             autoUpdateAttempted.set(true)
-            refreshEngineStatusSnapshot()
-            return@withContext Result.success(false)
+            val snap = refreshEngineStatusSnapshot(trackVersionChanges = true)
+            return@withContext Result.success(snap.updatedComponents.isNotEmpty())
         }
         // Let immediate user interaction (paste + Periksa) run unblocked before holding write lock
         kotlinx.coroutines.delay(1500L)
@@ -1185,10 +1211,17 @@ class YoutubeDlMediaEngine(
                     appContext,
                     YoutubeDL.UpdateChannel._STABLE
                 )
-                val upstreamBundle = runCatching { checkStableUpstreamNativeBundleVersion() }.getOrNull()
+                val (upstreamBundle, upstreamMedia3) = runCatching {
+                    checkStableUpstreamComponentVersions()
+                }.getOrDefault(null to null)
                 markAutoUpdateChecked()
-                refreshEngineStatusSnapshot(upstreamBundle)
-                status == YoutubeDL.UpdateStatus.DONE
+                val snap = refreshEngineStatusSnapshot(
+                    upstreamBundle = upstreamBundle,
+                    upstreamMedia3 = upstreamMedia3,
+                    ytdlpOtaUpdated = status == YoutubeDL.UpdateStatus.DONE,
+                    trackVersionChanges = true
+                )
+                status == YoutubeDL.UpdateStatus.DONE || snap.updatedComponents.isNotEmpty()
             }
         } finally {
             lock.unlock()
@@ -1244,38 +1277,127 @@ class YoutubeDlMediaEngine(
         repairMissingYtdlpLocked()
     }
 
-    private fun checkStableUpstreamNativeBundleVersion(): String? {
+    private fun checkStableUpstreamComponentVersions(): Pair<String?, String?> {
         val ffLatest = AppReleaseChecker.fetchLatestStableMavenVersion(MAVEN_FFMPEG_METADATA_URL)
         val libLatest = AppReleaseChecker.fetchLatestStableMavenVersion(MAVEN_LIBRARY_METADATA_URL)
-        val candidates = listOfNotNull(ffLatest, libLatest)
-        if (candidates.isEmpty()) return null
-        var best = candidates.first()
-        for (c in candidates.drop(1)) {
-            if (AppReleaseChecker.isVersionNewer(c, best)) {
-                best = c
+        val media3Latest = AppReleaseChecker.fetchLatestStableMavenVersion(MAVEN_MEDIA3_METADATA_URL)
+        val bundleCandidates = listOfNotNull(ffLatest, libLatest)
+        var bestBundle: String? = bundleCandidates.firstOrNull()
+        for (c in bundleCandidates.drop(1)) {
+            if (bestBundle == null || AppReleaseChecker.isVersionNewer(c, bestBundle)) {
+                bestBundle = c
             }
         }
-        return best
+        return bestBundle to media3Latest
     }
 
-    private fun refreshEngineStatusSnapshot(upstreamBundle: String? = cachedEngineStatus.get().upstreamEngineBundleVersion): EngineStatusInfo {
+    private fun refreshEngineStatusSnapshot(
+        upstreamBundle: String? = cachedEngineStatus.get().upstreamEngineBundleVersion,
+        upstreamMedia3: String? = cachedEngineStatus.get().upstreamMedia3Version,
+        ytdlpOtaUpdated: Boolean = false,
+        trackVersionChanges: Boolean = false
+    ): EngineStatusInfo {
         val ytVer = getExtractorVersion()
         val ffmpegVer = probeFfmpegVersion()
         val pythonVer = probePythonVersion()
         val quickJsVer = probeQuickJsVersion()
+        val media3Ver = probeMedia3Version()
+
+        if (trackVersionChanges) {
+            recordAndDetectVersionChanges(
+                ytVer = ytVer,
+                ffmpegVer = ffmpegVer,
+                pythonVer = pythonVer,
+                quickJsVer = quickJsVer,
+                media3Ver = media3Ver,
+                ytdlpOtaUpdated = ytdlpOtaUpdated
+            )
+        }
+
         val hasNewerBundle = upstreamBundle != null &&
             AppReleaseChecker.isVersionNewer(upstreamBundle, BUNDLED_ENGINE_ARTIFACT_VERSION)
+        val hasNewerMedia3 = upstreamMedia3 != null &&
+            AppReleaseChecker.isVersionNewer(upstreamMedia3, media3Ver)
+
         val updated = EngineStatusInfo(
             ytDlpVersion = ytVer,
             ffmpegVersion = ffmpegVer,
             pythonVersion = pythonVer,
             quickJsVersion = quickJsVer,
+            media3Version = media3Ver,
             upstreamEngineBundleVersion = upstreamBundle,
-            hasNewerUpstreamBundle = hasNewerBundle
+            upstreamMedia3Version = upstreamMedia3,
+            hasNewerUpstreamBundle = hasNewerBundle,
+            hasNewerUpstreamMedia3 = hasNewerMedia3,
+            updatedComponents = sessionUpdatedComponents.values.toList()
         )
         cachedEngineStatus.set(updated)
         return updated
     }
+
+    private fun recordAndDetectVersionChanges(
+        ytVer: String?,
+        ffmpegVer: String?,
+        pythonVer: String?,
+        quickJsVer: String?,
+        media3Ver: String?,
+        ytdlpOtaUpdated: Boolean
+    ) {
+        val prefs = appContext.getSharedPreferences(ENGINE_PREFS, Context.MODE_PRIVATE)
+        val isUpdatedPackageInstall = runCatching {
+            val pm = appContext.packageManager
+            val info = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(appContext.packageName, android.content.pm.PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(appContext.packageName, 0)
+            }
+            info.lastUpdateTime > info.firstInstallTime + 2_000L
+        }.getOrDefault(false)
+        val hasPriorInstallBaseline = prefs.contains(KEY_SEEN_BASELINES) ||
+            prefs.contains(KEY_LAST_AUTO_UPDATE_MS) ||
+            isUpdatedPackageInstall
+
+        data class TrackedSpec(
+            val id: String,
+            val prefKey: String,
+            val displayName: String,
+            val currentVer: String?,
+            val isOta: Boolean,
+            val legacyPriorVersion: String? = null
+        )
+
+        val tracked = listOf(
+            TrackedSpec("yt-dlp", KEY_SEEN_YTDLP, "yt-dlp", ytVer, isOta = true),
+            TrackedSpec("ffmpeg", KEY_SEEN_FFMPEG, "FFmpeg", ffmpegVer, isOta = false),
+            TrackedSpec("media3", KEY_SEEN_MEDIA3, "Media3 Player", media3Ver, isOta = false, legacyPriorVersion = PREVIOUS_BUNDLED_MEDIA3_VERSION),
+            TrackedSpec("python", KEY_SEEN_PYTHON, "Python", pythonVer, isOta = false),
+            TrackedSpec("quickjs", KEY_SEEN_QUICKJS, "QuickJS", quickJsVer, isOta = false)
+        )
+
+        val editor = prefs.edit()
+        for (spec in tracked) {
+            val curr = spec.currentVer?.takeIf { it.isNotBlank() } ?: continue
+            val prev = prefs.getString(spec.prefKey, null)
+                ?: if (hasPriorInstallBaseline) spec.legacyPriorVersion else null
+            val otaJustUpdated = spec.id == "yt-dlp" && ytdlpOtaUpdated
+            val versionChanged = hasPriorInstallBaseline && prev != null && prev != curr
+            if (otaJustUpdated || versionChanged) {
+                sessionUpdatedComponents[spec.id] = EngineComponentVersion(
+                    id = spec.id,
+                    displayName = spec.displayName,
+                    version = curr,
+                    isOtaUpdatable = spec.isOta
+                )
+            }
+            editor.putString(spec.prefKey, curr)
+        }
+        editor.putBoolean(KEY_SEEN_BASELINES, true)
+        editor.apply()
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun probeMedia3Version(): String = MediaLibraryInfo.VERSION
 
     private fun probeFfmpegVersion(): String? {
         val (ffmpegBin, ldLibPath) = resolveFfmpegEnv() ?: return null
@@ -1548,12 +1670,21 @@ class YoutubeDlMediaEngine(
         const val SESSION_PREVIEW_CACHE_MS = 5L * 60L * 1000L
         const val AUTO_UPDATE_INTERVAL_MS = 6L * 60L * 60L * 1000L
         const val BUNDLED_ENGINE_ARTIFACT_VERSION = "0.18.1"
+        const val PREVIOUS_BUNDLED_MEDIA3_VERSION = "1.4.1"
         const val MAVEN_FFMPEG_METADATA_URL =
             "https://repo1.maven.org/maven2/io/github/junkfood02/youtubedl-android/ffmpeg/maven-metadata.xml"
         const val MAVEN_LIBRARY_METADATA_URL =
             "https://repo1.maven.org/maven2/io/github/junkfood02/youtubedl-android/library/maven-metadata.xml"
+        const val MAVEN_MEDIA3_METADATA_URL =
+            "https://dl.google.com/dl/android/maven2/androidx/media3/media3-exoplayer/maven-metadata.xml"
         const val ENGINE_PREFS = "grabox_engine_prefs"
         const val KEY_LAST_AUTO_UPDATE_MS = "last_auto_update_check_ms"
+        const val KEY_SEEN_BASELINES = "seen_component_baselines"
+        const val KEY_SEEN_YTDLP = "seen_ver_ytdlp"
+        const val KEY_SEEN_FFMPEG = "seen_ver_ffmpeg"
+        const val KEY_SEEN_MEDIA3 = "seen_ver_media3"
+        const val KEY_SEEN_PYTHON = "seen_ver_python"
+        const val KEY_SEEN_QUICKJS = "seen_ver_quickjs"
         const val MIN_EXPECTED_YOUTUBE_HD_HEIGHT = 360
         const val FAST_YOUTUBE_CLIENTS = "visionos,android_sdkless"
         const val ALT_YOUTUBE_CLIENTS = "visionos,android_sdkless,tv_samsung,web_safari"

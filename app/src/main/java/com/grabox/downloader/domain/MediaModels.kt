@@ -99,17 +99,18 @@ data class MediaEditConfig(
         }
     }
 
-    fun buildSummaryLabel(totalDurationMs: Long): String {
+    fun buildSummaryLabel(totalDurationMs: Long, strings: GrabOxStrings? = null): String {
         val norm = normalized(totalDurationMs)
+        val unit = strings?.secondsShortUnit ?: "dtk"
         val parts = buildList {
             if (hasTrim(totalDurationMs)) {
                 add("${formatEditTimestamp(norm.trimStartMs)}-${formatEditTimestamp(norm.trimEndMs)}")
             }
             if (norm.fadeInSeconds > 0) {
-                add("Fade In ${formatFadeSeconds(norm.fadeInSeconds)}")
+                add("Fade In ${formatFadeSeconds(norm.fadeInSeconds, unit)}")
             }
             if (norm.fadeOutSeconds > 0) {
-                add("Fade Out ${formatFadeSeconds(norm.fadeOutSeconds)}")
+                add("Fade Out ${formatFadeSeconds(norm.fadeOutSeconds, unit)}")
             }
             if (norm.volumePercent != 100) {
                 add("Vol ${norm.volumePercent}%")
@@ -162,7 +163,8 @@ fun formatEditTimestamp(ms: Long): String {
     }
 }
 
-fun formatFadeSeconds(seconds: Int): String = "${seconds.coerceAtLeast(0)} dtk"
+fun formatFadeSeconds(seconds: Int, unitSuffix: String = "dtk"): String =
+    if (unitSuffix == "s") "${seconds.coerceAtLeast(0)}s" else "${seconds.coerceAtLeast(0)} $unitSuffix"
 
 enum class AudioBitrate(
     val kbps: Int,

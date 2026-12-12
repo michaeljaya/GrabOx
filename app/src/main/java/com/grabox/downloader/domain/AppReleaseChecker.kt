@@ -14,14 +14,48 @@ data class AppUpdateInfo(
     val hasApkAsset: Boolean
 )
 
+data class EngineComponentVersion(
+    val id: String,
+    val displayName: String,
+    val version: String,
+    val isOtaUpdatable: Boolean
+)
+
 data class EngineStatusInfo(
     val ytDlpVersion: String? = null,
     val ffmpegVersion: String? = null,
     val pythonVersion: String? = null,
     val quickJsVersion: String? = null,
+    val media3Version: String? = null,
     val upstreamEngineBundleVersion: String? = null,
-    val hasNewerUpstreamBundle: Boolean = false
-)
+    val upstreamMedia3Version: String? = null,
+    val hasNewerUpstreamBundle: Boolean = false,
+    val hasNewerUpstreamMedia3: Boolean = false,
+    val updatedComponents: List<EngineComponentVersion> = emptyList()
+) {
+    fun allActiveComponents(): List<EngineComponentVersion> = buildList {
+        ytDlpVersion?.takeIf { it.isNotBlank() }?.let {
+            add(EngineComponentVersion("yt-dlp", "yt-dlp", it, isOtaUpdatable = true))
+        }
+        ffmpegVersion?.takeIf { it.isNotBlank() }?.let {
+            add(EngineComponentVersion("ffmpeg", "FFmpeg", it, isOtaUpdatable = false))
+        }
+        media3Version?.takeIf { it.isNotBlank() }?.let {
+            add(EngineComponentVersion("media3", "Media3 Player", it, isOtaUpdatable = false))
+        }
+        pythonVersion?.takeIf { it.isNotBlank() }?.let {
+            add(EngineComponentVersion("python", "Python", it, isOtaUpdatable = false))
+        }
+        quickJsVersion?.takeIf { it.isNotBlank() }?.let {
+            add(EngineComponentVersion("quickjs", "QuickJS", it, isOtaUpdatable = false))
+        }
+    }
+
+    fun compactSummaryLabel(): String {
+        val count = allActiveComponents().size.coerceAtLeast(1)
+        return "$count modul"
+    }
+}
 
 object AppReleaseChecker {
 
@@ -44,7 +78,7 @@ object AppReleaseChecker {
     fun fetchLatestStableMavenVersion(metadataUrl: String): String? {
         val xmlText = executeHttpsGet(
             initialUrl = metadataUrl,
-            allowedHosts = setOf("repo1.maven.org"),
+            allowedHosts = setOf("repo1.maven.org", "dl.google.com"),
             acceptHeader = "application/xml, text/xml"
         ) ?: return null
         return parseMavenStableReleaseVersion(xmlText)

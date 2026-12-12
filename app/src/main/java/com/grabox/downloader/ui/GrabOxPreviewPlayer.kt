@@ -86,12 +86,19 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.grabox.downloader.R
 import com.grabox.downloader.data.AudioWaveformExtractor
+import com.grabox.downloader.domain.GrabOxStrings
+import com.grabox.downloader.domain.LocalAppStrings
 import com.grabox.downloader.domain.MediaEditConfig
 import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.formatEditTimestamp
 import com.grabox.downloader.ui.theme.LocalGrabOxColors
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
+
+private enum class PreviewErrorKind {
+    STREAM_UNAVAILABLE,
+    UNSAFE_URL
+}
 
 @Stable
 class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
@@ -125,8 +132,15 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
         private set
     var hasRenderedFirstFrame by mutableStateOf(false)
         private set
-    var errorMessage by mutableStateOf<String?>(null)
-        private set
+    private var errorKind by mutableStateOf<PreviewErrorKind?>(null)
+    val hasError: Boolean
+        get() = errorKind != null
+
+    fun localizedErrorMessage(strings: GrabOxStrings): String? = when (errorKind) {
+        PreviewErrorKind.STREAM_UNAVAILABLE -> strings.streamUnavailableMsg
+        PreviewErrorKind.UNSAFE_URL -> strings.secureStreamUnavailableMsg
+        null -> null
+    }
 
     private var onDurationDiscoveredCallback: ((Long) -> Unit)? = null
 
@@ -147,7 +161,7 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
             isBuffering = playbackState == Player.STATE_BUFFERING
             if (playbackState == Player.STATE_READY) {
                 isInitialPreparing = false
-                errorMessage = null
+                errorKind = null
                 val dur = player.duration
                 if (dur > 0L && dur != C.TIME_UNSET) {
                     durationMs = dur
@@ -173,7 +187,7 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
             isBuffering = false
             isInitialPreparing = false
             isPlaying = false
-            errorMessage = "Preview streaming tidak tersedia dari server sumber. Pengaturan pangkas, fade, dan volume tetap aktif secara manual."
+            errorKind = PreviewErrorKind.STREAM_UNAVAILABLE
         }
     }
 
@@ -197,17 +211,17 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
             player.stop()
             player.clearMediaItems()
             isInitialPreparing = false
-            errorMessage = "Tautan preview aman (HTTPS) belum tersedia untuk media ini. Gunakan kontrol editor manual di bawah."
+            errorKind = PreviewErrorKind.UNSAFE_URL
             return
         }
         val safeStreamUrl = streamUrl!!
 
         val sortedHeaders = headers.entries.sortedBy { it.key }.joinToString("&") { "${it.key}=${it.value}" }
         val key = "${mode.name}|$streamUrl|${companionAudioUrl.orEmpty()}|$sortedHeaders"
-        if (loadedStreamKey == key && errorMessage == null) return
+        if (loadedStreamKey == key && errorKind == null) return
 
         loadedStreamKey = key
-        errorMessage = null
+        errorKind = null
         isBuffering = true
         isInitialPreparing = true
         hasRenderedFirstFrame = false
@@ -263,12 +277,12 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
         onDurationDiscovered: (Long) -> Unit
     ) {
         loadedStreamKey = null
-        errorMessage = null
+        errorKind = null
         bindStream(mode, streamUrl, companionAudioUrl, headers, initialPositionMs, autoPlayOnSwitch = false, onDurationDiscovered)
     }
 
     fun togglePlayPause(trimStartMs: Long, trimEndMs: Long) {
-        if (errorMessage != null) return
+        if (errorKind != null) return
         if (player.isPlaying) {
             pause()
         } else {
@@ -558,12 +572,13 @@ fun EditMediaPlayerSurface(
     modifier: Modifier = Modifier
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     val effectiveTotalMs = totalDurationMs.takeIf { it > 0L } ?: controller.durationMs
     var showSpinner by remember { mutableStateOf(false) }
     var isFullscreen by remember { mutableStateOf(false) }
 
-    LaunchedEffect(mode, controller.errorMessage) {
-        if (mode != OutputFormat.MP4 || controller.errorMessage != null) {
+    LaunchedEffect(mode, controller.hasError) {
+        if (mode != OutputFormat.MP4 || controller.hasError) {
             isFullscreen = false
         }
     }
@@ -590,7 +605,7 @@ fun EditMediaPlayerSurface(
                 shape = RoundedCornerShape(16.dp)
             )
     ) {
-        if (mode == OutputFormat.MP4 && controller.errorMessage == null) {
+        if (mode == OutputFormat.MP4 && !controller.hasError) {
             if (!thumbnailUrl.isNullOrBlank() && !controller.hasRenderedFirstFrame) {
                 AsyncImage(
                     model = thumbnailUrl,
@@ -644,7 +659,7 @@ fun EditMediaPlayerSurface(
             )
         }
 
-        if (controller.errorMessage != null) {
+        if (controller.hasError) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -660,7 +675,7 @@ fun EditMediaPlayerSurface(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = controller.errorMessage ?: "Preview tidak tersedia.",
+                    text = controller.localizedErrorMessage(strings) ?: strings.previewGenericUnavailable,
                     style = MaterialTheme.typography.bodySmall,
                     color = Color.White.copy(alpha = 0.92f),
                     maxLines = 3,
@@ -686,7 +701,7 @@ fun EditMediaPlayerSurface(
                             modifier = Modifier.size(16.dp)
                         )
                         Text(
-                            text = "Muat Ulang Preview",
+                            text = strings.reloadPreviewLabel,
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = colors.onAccent
                         )
@@ -759,7 +774,7 @@ fun EditMediaPlayerSurface(
                                 } else {
                                     Icon(
                                         imageVector = Icons.Rounded.PlayArrow,
-                                        contentDescription = "Putar Preview",
+                                        contentDescription = strings.playPreviewDesc,
                                         tint = Color.White,
                                         modifier = Modifier.size(30.dp)
                                     )
@@ -778,14 +793,14 @@ fun EditMediaPlayerSurface(
                     .padding(10.dp)
             ) {
                 Text(
-                    text = if (mode == OutputFormat.MP3) "Preview Audio MP3" else "Preview Video MP4",
+                    text = if (mode == OutputFormat.MP3) strings.previewAudioMp3Tag else strings.previewVideoMp4Tag,
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                     color = colors.onAccent,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                 )
             }
 
-            if (mode == OutputFormat.MP4 && controller.errorMessage == null) {
+            if (mode == OutputFormat.MP4 && !controller.hasError) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -805,7 +820,7 @@ fun EditMediaPlayerSurface(
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 painter = painterResource(id = R.drawable.ic_fullscreen),
-                                contentDescription = "Perbesar preview video layar penuh",
+                                contentDescription = strings.expandFullscreenDesc,
                                 tint = Color.White,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -838,7 +853,7 @@ fun EditMediaPlayerSurface(
         }
     }
 
-    if (isFullscreen && mode == OutputFormat.MP4 && controller.errorMessage == null) {
+    if (isFullscreen && mode == OutputFormat.MP4 && !controller.hasError) {
         FullscreenVideoPreviewDialog(
             controller = controller,
             title = title,
@@ -859,6 +874,7 @@ private fun FullscreenVideoPreviewDialog(
     onDismiss: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
     var showOverlay by remember { mutableStateOf(true) }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
@@ -956,7 +972,7 @@ private fun FullscreenVideoPreviewDialog(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Text(
-                                text = title.ifBlank { "Preview Video MP4" },
+                                text = title.ifBlank { strings.previewFallbackTitle },
                                 style = MaterialTheme.typography.titleSmall,
                                 color = Color.White,
                                 maxLines = 1,
@@ -964,7 +980,7 @@ private fun FullscreenVideoPreviewDialog(
                             )
                             if (norm.hasTrim(effectiveTotalMs)) {
                                 Text(
-                                    text = "Klip ${formatEditTimestamp(norm.trimStartMs)} – ${formatEditTimestamp(norm.trimEndMs)}",
+                                    text = "${strings.clipWord} ${formatEditTimestamp(norm.trimStartMs)} – ${formatEditTimestamp(norm.trimEndMs)}",
                                     style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                                     color = Color(0xFF93C5FD)
                                 )
@@ -987,7 +1003,7 @@ private fun FullscreenVideoPreviewDialog(
                             ) {
                                 Icon(
                                     painter = painterResource(id = R.drawable.ic_fullscreen_exit),
-                                    contentDescription = "Perkecil preview video",
+                                    contentDescription = strings.collapseFullscreenDesc,
                                     tint = Color.White,
                                     modifier = Modifier.size(22.dp)
                                 )
@@ -1013,14 +1029,14 @@ private fun FullscreenVideoPreviewDialog(
                             if (controller.isPlaying) {
                                 Icon(
                                     painter = painterResource(id = R.drawable.ic_pause),
-                                    contentDescription = "Jeda Preview",
+                                    contentDescription = strings.pausePreviewDesc,
                                     tint = Color.White,
                                     modifier = Modifier.size(28.dp)
                                 )
                             } else {
                                 Icon(
                                     imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = "Putar Preview",
+                                    contentDescription = strings.playPreviewDesc,
                                     tint = Color.White,
                                     modifier = Modifier.size(34.dp)
                                 )
@@ -1071,7 +1087,7 @@ private fun FullscreenVideoPreviewDialog(
                                 ) {
                                     Icon(
                                         painter = painterResource(id = R.drawable.ic_skip_previous),
-                                        contentDescription = "Ke awal klip",
+                                        contentDescription = strings.skipToClipStartDesc,
                                         tint = Color.White,
                                         modifier = Modifier.size(22.dp)
                                     )
@@ -1085,14 +1101,14 @@ private fun FullscreenVideoPreviewDialog(
                                     if (controller.isPlaying) {
                                         Icon(
                                             painter = painterResource(id = R.drawable.ic_pause),
-                                            contentDescription = "Jeda",
+                                            contentDescription = strings.pauseLabel,
                                             tint = Color.White,
                                             modifier = Modifier.size(22.dp)
                                         )
                                     } else {
                                         Icon(
                                             imageVector = Icons.Rounded.PlayArrow,
-                                            contentDescription = "Putar",
+                                            contentDescription = strings.playLabel,
                                             tint = Color.White,
                                             modifier = Modifier.size(24.dp)
                                         )

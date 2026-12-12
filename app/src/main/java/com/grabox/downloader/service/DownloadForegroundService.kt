@@ -13,6 +13,8 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.grabox.downloader.MainActivity
+import com.grabox.downloader.domain.AppLanguage
+import com.grabox.downloader.domain.grabOxStringsFor
 
 class DownloadForegroundService : Service() {
 
@@ -22,8 +24,14 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Memproses unduhan GrabOx"
-        val detail = intent?.getStringExtra(EXTRA_DETAIL) ?: "Sedang berjalan di perangkat"
+        val lang = intent?.getStringExtra(EXTRA_LANGUAGE)?.let { raw ->
+            runCatching { AppLanguage.valueOf(raw) }.getOrNull()
+        } ?: AppLanguage.ID
+        val strings = grabOxStringsFor(lang)
+        val title = intent?.getStringExtra(EXTRA_TITLE)
+            ?: if (lang == AppLanguage.ENG) "Processing GrabOx download" else "Memproses unduhan GrabOx"
+        val detail = intent?.getStringExtra(EXTRA_DETAIL)
+            ?: if (lang == AppLanguage.ENG) "Running on device" else "Sedang berjalan di perangkat"
         val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
         val notification = buildNotification(this, title, detail, progress)
 
@@ -69,12 +77,20 @@ class DownloadForegroundService : Service() {
         private const val EXTRA_TITLE = "extra_title"
         private const val EXTRA_DETAIL = "extra_detail"
         private const val EXTRA_PROGRESS = "extra_progress"
+        private const val EXTRA_LANGUAGE = "extra_language"
 
-        fun startOrUpdate(context: Context, title: String, detail: String, progressPercent: Int) {
+        fun startOrUpdate(
+            context: Context,
+            title: String,
+            detail: String,
+            progressPercent: Int,
+            language: AppLanguage = AppLanguage.ID
+        ) {
             val intent = Intent(context, DownloadForegroundService::class.java).apply {
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_DETAIL, detail)
                 putExtra(EXTRA_PROGRESS, progressPercent)
+                putExtra(EXTRA_LANGUAGE, language.name)
             }
             runCatching {
                 ContextCompat.startForegroundService(context, intent)

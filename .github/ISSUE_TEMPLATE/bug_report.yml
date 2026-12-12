@@ -1,0 +1,90 @@
+name: Bug Report
+description: Report a crash, download failure, UI layout issue, or media editing bug in GrabOx.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **GrabOx**! Please fill out the details below so we can reproduce it cleanly.
+  - type: input
+    id: app_version
+    attributes:
+      label: GrabOx Version
+      description: Found in Tentang GrabOx / About GrabOx (e.g., v2.1.5).
+      placeholder: "v2.1.5"
+    validations:
+      required: true
+  - type: dropdown
+    id: abi
+    attributes:
+      label: APK Variant (ABI)
+      options:
+        - arm64-v8a
+        - armeabi-v7a
+        - x86
+        - Built locally from source / Unknown
+    validations:
+      required: true
+  - type: input
+    id: device_os
+    attributes:
+      label: Device Model & Android Version
+      placeholder: "e.g., Samsung Galaxy A54 / Android 14 (API 34)"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Source Platform
+      options:
+        - YouTube
+        - Instagram
+        - TikTok
+        - X (Twitter)
+        - Facebook
+        - Pinterest
+        - Dailymotion
+        - Twitch
+        - N/A (General App / UI)
+    validations:
+      required: true
+  - type: dropdown
+    id: feature_area
+    attributes:
+      label: Feature Area
+      options:
+        - Link Validation & Metadata Fetch (Check / Periksa)
+        - Audio MP3 Download (128-320 kbps)
+        - Video MP4 Download & Carousel Selection
+        - Edit Studio (Trim / Fade In-Out / Audio Volume 0-200%)
+        - Media3 Preview Player / Fullscreen Preview
+        - Cover / Thumbnail Gallery Picker
+        - Download Queue / History / Clear All
+        - About GrabOx / Package Components / Updates
+        - Language Switch (ID | ENG) or Theme (Light / Dark)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Describe the bug clearly, including any error card or banner text shown.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Public link type (omit private links), selected format/edits, and exact taps.
+      placeholder: |
+        1. Paste link ...
+        2. Tap Check
+        3. Open Edit -> Edit MP3 / Edit MP4 ...
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Screenshots / Logcat (Optional)
+      description: Attach screenshots or relevant stack traces if available.

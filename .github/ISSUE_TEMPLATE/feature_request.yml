@@ -1,0 +1,42 @@
+name: Feature Request
+description: Suggest an enhancement or improvement for GrabOx.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea for **GrabOx**? Please check the current features in `README.md` first and describe your proposal below.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Platform Support / Link Handling
+        - MP3 / MP4 Quality & Conversion
+        - Edit Studio (Trim / Fade / Volume / Cover)
+        - Media3 Preview Player
+        - UI / UX / Animations / Localization (ID | ENG)
+        - Accessibility / Performance
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What limitation or workflow friction does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you expect the feature or UI to work.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional Context (Optional)
+      description: References, mockups, or compatibility notes (e.g., Android API constraints).

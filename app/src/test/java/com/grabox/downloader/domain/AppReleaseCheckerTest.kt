@@ -134,6 +134,7 @@ class AppReleaseCheckerTest {
                 apkUpdateTag = "v2.1.6"
             )
         )
+        assertTrue(idNotice.contains("Komponen pendukung"))
         assertTrue(idNotice.contains("Media3 Player v1.8.1"))
         assertTrue(idNotice.contains("v2.1.6"))
 
@@ -145,14 +146,22 @@ class AppReleaseCheckerTest {
                 )
             )
         )
+        assertTrue(engNotice.contains("Supporting components"))
         assertTrue(engNotice.contains("yt-dlp v2026.12.10"))
         assertTrue(engNotice.contains("Media3 Player v1.8.1"))
+
+        val upToDateId = IndonesianStrings.formatBannerNotice(
+            EngineBannerNotice.PackageUpToDate(packageSummary = status.compactSummaryLabel())
+        )
+        assertTrue(upToDateId.contains("5 komponen"))
 
         val upToDateEng = EnglishStrings.formatBannerNotice(
             EngineBannerNotice.PackageUpToDate(packageSummary = status.compactSummaryLabel())
         )
-        assertTrue(upToDateEng.contains("5 modules"))
-        assertFalse(upToDateEng.contains("5 modul "))
+        assertTrue(upToDateEng.contains("5 components"))
+        assertFalse(upToDateEng.contains("5 komponen"))
+        assertEquals("Komponen Pendukung", IndonesianStrings.packageComponentsTitle)
+        assertEquals("Supporting Components", EnglishStrings.packageComponentsTitle)
     }
 
     @Test

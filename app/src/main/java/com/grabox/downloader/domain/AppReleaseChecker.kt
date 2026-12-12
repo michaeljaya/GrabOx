@@ -53,7 +53,7 @@ data class EngineStatusInfo(
 
     fun compactSummaryLabel(): String {
         val count = allActiveComponents().size.coerceAtLeast(1)
-        return "$count modul"
+        return "$count komponen"
     }
 }
 

@@ -39,11 +39,11 @@ Download the signed APK matching your device architecture from the [GitHub Relea
 
 | APK Variant | Target Devices |
 | :--- | :--- |
-| `GrabOx-v2.1.5-arm64.apk` | Most modern 64-bit Android phones and tablets (`arm64-v8a`) |
-| `GrabOx-v2.1.5-armeabi-v7a.apk` | Older 32-bit ARM Android devices (`armeabi-v7a`) |
-| `GrabOx-v2.1.5-x86.apk` | x86 Android emulators and x86 devices (`x86`) |
+| `GrabOx-v2.1.6-arm64.apk` | Most modern 64-bit Android phones and tablets (`arm64-v8a`) |
+| `GrabOx-v2.1.6-armeabi-v7a.apk` | Older 32-bit ARM Android devices (`armeabi-v7a`) |
+| `GrabOx-v2.1.6-x86.apk` | x86 Android emulators and x86 devices (`x86`) |
 
-GrabOx also checks GitHub Releases for newer verified APKs, syncs `yt-dlp` over the `STABLE` OTA channel, and displays version updates per module inside **About GrabOx → Package Components**.
+GrabOx also checks GitHub Releases for newer verified APKs, syncs `yt-dlp` over the `STABLE` OTA channel, and displays version updates per module inside **About GrabOx → Supporting Components**.
 
 ---
 
@@ -53,7 +53,7 @@ GrabOx also checks GitHub Releases for newer verified APKs, syncs `yt-dlp` over 
 - **Live Edit Studio (`Edit MP3` & `Edit MP4`)**: Preview audio or video streams directly via **AndroidX Media3 (ExoPlayer + HLS)**, trim clips, apply fades and volume boost, or expand MP4 preview to fullscreen.
 - **Local Transcoding & Tagging**: Encodes **MP3** (`128`, `192`, `256`, `320 kbps`) or muxes **MP4** across available source resolutions using on-device `yt-dlp` and `FFmpeg`. Edits to **File Name** and **Artist or Creator** are written to ID3v2/MP4 metadata tags and indexed into `MediaStore` (`Music/GrabOx` and `Movies/GrabOx`).
 - **Queue, History & Smooth Scroll**: Downloads run in a foreground service (`DownloadForegroundService`) with single-item removal, animated **Clear All**, retry actions, detail inspection, and coordinated auto-scroll across cards and keyboard focus.
-- **Unified Package Components & Bilingual UI**: Inspect `yt-dlp`, `FFmpeg`, `Media3 Player`, `Python`, and `QuickJS` under one expandable **Package Components** block, and switch between **Indonesian (`ID`)** and **English (`ENG`)** live inside **About GrabOx**.
+- **Unified Supporting Components & Bilingual UI**: Inspect `yt-dlp`, `FFmpeg`, `Media3 Player`, `Python`, and `QuickJS` under one expandable **Supporting Components** block, and switch between **Indonesian (`ID`)** and **English (`ENG`)** live inside **About GrabOx**.
 - **Light & Dark Themes**: Monochrome palette with Cobalt Blue accents across both themes, persistent theme/language preferences, and edge-to-edge system bars.
 
 ---

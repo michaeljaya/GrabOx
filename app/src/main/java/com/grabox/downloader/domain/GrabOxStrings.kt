@@ -132,7 +132,6 @@ data class GrabOxStrings(
     val aboutTitle: String,
     val aboutDescription: String,
     val newReleasePillPrefix: String,
-    val newApkNoticeFormat: String,
     val packageComponentsTitle: String,
     val packageComponentsSubtitle: String,
     val packageComponentUpdatedPrefix: String,
@@ -281,12 +280,12 @@ data class GrabOxStrings(
                 val items = notice.components.joinToString(", ") { "${it.displayName} v${it.version}" }
                 val base = if (language == AppLanguage.ID) {
                     if (notice.components.size == 1) {
-                        "Komponen Package berhasil diperbarui: $items telah diperbarui."
+                        "Komponen pendukung berhasil diperbarui: $items telah diperbarui."
                     } else {
-                        "Komponen Package berhasil diperbarui: $items."
+                        "Komponen pendukung berhasil diperbarui: $items."
                     }
                 } else {
-                    "Package Components updated successfully: $items."
+                    "Supporting components updated: $items."
                 }
                 if (notice.apkUpdateTag != null) {
                     if (language == AppLanguage.ID) {
@@ -300,14 +299,16 @@ data class GrabOxStrings(
             }
             is EngineBannerNotice.PackageUpToDate -> {
                 val localizedSummary = if (language == AppLanguage.ENG) {
-                    notice.packageSummary.replace(" modul", " modules")
-                } else {
                     notice.packageSummary
+                        .replace(" komponen", " components")
+                        .replace(" modul", " components")
+                } else {
+                    notice.packageSummary.replace(" modul", " komponen")
                 }
                 val base = if (language == AppLanguage.ID) {
-                    "Komponen Package sudah menggunakan versi stabil terbaru ($localizedSummary)."
+                    "Komponen pendukung sudah menggunakan versi stabil terbaru ($localizedSummary)."
                 } else {
-                    "Package Components are on the latest stable release ($localizedSummary)."
+                    "Supporting components are on the latest stable release ($localizedSummary)."
                 }
                 if (notice.apkUpdateTag != null) {
                     if (language == AppLanguage.ID) {
@@ -326,7 +327,7 @@ data class GrabOxStrings(
 val IndonesianStrings = GrabOxStrings(
     language = AppLanguage.ID,
     splashLogoDesc = "Logo GrabOx",
-    infoBadgeDescDefault = "Info dan pembaruan komponen package",
+    infoBadgeDescDefault = "Info dan pembaruan komponen pendukung",
     infoBadgeDescUpdate = "Info dan pembaruan rilis baru tersedia",
     switchToLightDesc = "Beralih ke mode terang",
     switchToDarkDesc = "Beralih ke mode gelap",
@@ -423,8 +424,7 @@ val IndonesianStrings = GrabOxStrings(
     aboutTitle = "Tentang GrabOx",
     aboutDescription = "Unduh MP3 dan MP4 dari YouTube, Instagram, TikTok, X, Facebook, Pinterest, Dailymotion, dan Twitch langsung di perangkat.",
     newReleasePillPrefix = "Rilis Baru",
-    newApkNoticeFormat = "Pembaruan APK versi %s telah tersedia.",
-    packageComponentsTitle = "Komponen Package",
+    packageComponentsTitle = "Komponen Pendukung",
     packageComponentsSubtitle = "%d komponen aktif · Pembaruan otomatis",
     packageComponentUpdatedPrefix = "Baru diperbarui:",
     packageNativeUpstreamHint = "Versi lebih baru tersedia (%s). Perbarui aplikasi untuk mendapatkannya.",
@@ -470,7 +470,7 @@ val IndonesianStrings = GrabOxStrings(
     statusFallbackMp3 = "Mencoba jalur cadangan MP3...",
     statusFallbackVideo = "Mencoba jalur cadangan video...",
     statusSavedInPrefix = "Tersimpan di",
-    checkingBannerText = "Memeriksa pembaruan rilis stabil Komponen Package & aplikasi...",
+    checkingBannerText = "Memeriksa pembaruan komponen pendukung & aplikasi...",
     updateFailedBannerText = "Gagal memeriksa pembaruan komponen saat ini. Coba lagi nanti.",
     storageLowBannerText = "Ruang penyimpanan perangkat hampir penuh. Kosongkan minimal 50 MB sebelum mengunduh.",
     bitrateNote128 = "Hemat ukuran (sekitar 0,96 MB/menit)",
@@ -485,7 +485,7 @@ val IndonesianStrings = GrabOxStrings(
 val EnglishStrings = GrabOxStrings(
     language = AppLanguage.ENG,
     splashLogoDesc = "GrabOx Logo",
-    infoBadgeDescDefault = "Info and package component updates",
+    infoBadgeDescDefault = "Info and supporting component updates",
     infoBadgeDescUpdate = "Info and new app release available",
     switchToLightDesc = "Switch to light mode",
     switchToDarkDesc = "Switch to dark mode",
@@ -582,8 +582,7 @@ val EnglishStrings = GrabOxStrings(
     aboutTitle = "About GrabOx",
     aboutDescription = "Download MP3 and MP4 from YouTube, Instagram, TikTok, X, Facebook, Pinterest, Dailymotion, and Twitch directly on-device.",
     newReleasePillPrefix = "New Release",
-    newApkNoticeFormat = "APK version %s update is available.",
-    packageComponentsTitle = "Package Components",
+    packageComponentsTitle = "Supporting Components",
     packageComponentsSubtitle = "%d active components · Auto updates",
     packageComponentUpdatedPrefix = "Recently updated:",
     packageNativeUpstreamHint = "Newer version available (%s). Update the app to get it.",
@@ -629,7 +628,7 @@ val EnglishStrings = GrabOxStrings(
     statusFallbackMp3 = "Trying backup MP3 path...",
     statusFallbackVideo = "Trying backup video path...",
     statusSavedInPrefix = "Saved to",
-    checkingBannerText = "Checking stable updates for Package Components & app...",
+    checkingBannerText = "Checking updates for supporting components & app...",
     updateFailedBannerText = "Failed to check component updates right now. Please try again later.",
     storageLowBannerText = "Device storage is nearly full. Free at least 50 MB before downloading.",
     bitrateNote128 = "Compact size (around 0.96 MB/min)",

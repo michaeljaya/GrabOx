@@ -829,23 +829,9 @@ fun GrabOxScreen(
                     }
                 }
 
-                if (updateInfo != null) {
-                    Text(
-                        text = String.format(strings.newApkNoticeFormat, updateInfo.tagName),
-                        style = MaterialTheme.typography.bodySmall.copy(
-                            fontWeight = FontWeight.SemiBold,
-                            fontFeatureSettings = "tnum"
-                        ),
-                        color = colors.onError
-                    )
-                }
                 val uriHandler = LocalUriHandler.current
                 TactileTintedButton(
-                    label = if (updateInfo != null) {
-                        "${strings.appReleasesButton} · ${updateInfo.tagName}"
-                    } else {
-                        strings.appReleasesButton
-                    },
+                    label = strings.appReleasesButton,
                     iconRes = R.drawable.ic_open_external,
                     showBadgeDot = updateInfo != null,
                     onClick = {

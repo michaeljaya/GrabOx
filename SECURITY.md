@@ -6,7 +6,7 @@ Only the latest stable minor release line receives security fixes and `yt-dlp` e
 
 | Version | Supported | Notes |
 | --- | --- | --- |
-| `2.1.x` (`v2.1.5`) | ✅ Yes | Active release line (APK + OTA `yt-dlp` `STABLE` channel) |
+| `2.1.x` (`v2.1.6`) | ✅ Yes | Active release line (APK + OTA `yt-dlp` `STABLE` channel) |
 | `< 2.1.0` | ❌ No | Please upgrade to the latest release |
 
 ---

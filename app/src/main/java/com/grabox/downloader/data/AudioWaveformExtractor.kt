@@ -867,7 +867,14 @@ object AudioWaveformExtractor {
         if (!uri.scheme.equals("https", ignoreCase = true)) return false
         if (!uri.userInfo.isNullOrEmpty()) return false
         val host = uri.host?.lowercase()?.trimEnd('.') ?: return false
-        if (host.isBlank() || host == "localhost" || ipv4Regex.matches(host) || host.contains(":")) {
+        if (host.isBlank() ||
+            host == "localhost" ||
+            host.endsWith(".local") ||
+            host.endsWith(".internal") ||
+            host.endsWith(".arpa") ||
+            ipv4Regex.matches(host) ||
+            host.contains(":")
+        ) {
             return false
         }
         return true

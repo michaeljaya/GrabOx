@@ -44,18 +44,21 @@ object MediaStoreSaver {
         if (!sourceFile.exists() || sourceFile.length() == 0L) {
             throw IOException("Berkas hasil konversi kosong atau tidak ditemukan.")
         }
+        val safeFileName = File(targetFileName).name
+            .takeIf { it.isNotBlank() && !it.contains("..") && it != "." }
+            ?: throw IOException("Nama berkas tujuan tidak valid.")
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             saveViaMediaStoreQ(
                 context = context,
                 sourceFile = sourceFile,
-                targetFileName = targetFileName,
+                targetFileName = safeFileName,
                 outputFormat = outputFormat,
                 mediaTitle = mediaTitle,
                 mediaArtist = mediaArtist
             )
         } else {
-            saveLegacyPreQ(context, sourceFile, targetFileName, outputFormat)
+            saveLegacyPreQ(context, sourceFile, safeFileName, outputFormat)
         }
     }
 
@@ -170,7 +173,9 @@ object MediaStoreSaver {
 
         val safeContentUri = runCatching {
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", destination)
-        }.getOrElse { Uri.fromFile(destination) }
+        }.getOrElse { err ->
+            throw IOException("Gagal membuat URI berkas aman untuk penyimpanan perangkat.", err)
+        }
 
         return SavedMediaResult(
             contentUri = safeContentUri,

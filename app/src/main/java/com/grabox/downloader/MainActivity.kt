@@ -151,6 +151,7 @@ class MainActivity : ComponentActivity() {
                         onOpenMedia = { job -> viewModel.openDownloadedMedia(this@MainActivity, job) },
                         onToggleTheme = viewModel::onToggleTheme,
                         onUpdateEngine = viewModel::updateExtractorEngine,
+                        onRefreshUpdateStatus = viewModel::refreshUpdateStatus,
                         onDismissBanner = viewModel::dismissBanner
                     )
 
@@ -172,10 +173,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingShareIntent(intent: Intent?): Boolean {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
-            viewModel.onExternalSharedText(sharedText)
-            return true
+        val action = intent?.action ?: return false
+        val type = intent.type ?: return false
+        if (action == Intent.ACTION_SEND && type.startsWith("text/", ignoreCase = true)) {
+            val rawText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                ?.take(4096)
+                ?.replace(Regex("""[\u0000-\u0008\u000B\u000C\u000E-\u001F]"""), " ")
+            if (!rawText.isNullOrBlank()) {
+                viewModel.onExternalSharedText(rawText)
+                return true
+            }
         }
         return false
     }

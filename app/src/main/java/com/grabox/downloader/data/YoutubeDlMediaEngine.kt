@@ -3,8 +3,10 @@ package com.grabox.downloader.data
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import com.grabox.downloader.domain.AppReleaseChecker
 import com.grabox.downloader.domain.CarouselClip
 import com.grabox.downloader.domain.DownloadJob
+import com.grabox.downloader.domain.EngineStatusInfo
 import com.grabox.downloader.domain.JobStatus
 import com.grabox.downloader.domain.MediaEditConfig
 import com.grabox.downloader.domain.MediaEngine
@@ -28,10 +30,12 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -53,17 +57,25 @@ class YoutubeDlMediaEngine(
     private val metaProcessCounter = AtomicLong(0L)
     private val activeMetaProcessId = AtomicReference<String?>(null)
     private val activeFfmpegProcesses = ConcurrentHashMap<String, Process>()
+    private val cachedEngineStatus = AtomicReference(EngineStatusInfo())
 
     override suspend fun ensureInitialized(): Result<Unit> = withContext(Dispatchers.IO) {
-        if (initialized.get()) return@withContext Result.success(Unit)
+        if (initialized.get() && areNativePackagesPresent()) {
+            if (cachedEngineStatus.get().ffmpegVersion == null) {
+                refreshEngineStatusSnapshot()
+            }
+            return@withContext Result.success(Unit)
+        }
         runCatching {
             synchronized(initLock) {
-                if (!initialized.get()) {
-                    YoutubeDL.getInstance().init(appContext)
-                    FFmpeg.getInstance().init(appContext)
-                    initialized.set(true)
-                }
+                purgeBrokenNativePackageDirsLocked()
+                YoutubeDL.getInstance().init(appContext)
+                FFmpeg.getInstance().init(appContext)
+                repairMissingYtdlpLocked()
+                initialized.set(true)
             }
+            refreshEngineStatusSnapshot()
+            Unit
         }
     }
 
@@ -193,6 +205,7 @@ class YoutubeDlMediaEngine(
     ): com.yausername.youtubedl_android.YoutubeDLResponse {
         val request = YoutubeDLRequest(canonicalUrl).apply {
             addOption("--dump-single-json")
+            addOption("--ignore-config")
             addOption("--no-warnings")
             addOption("--skip-download")
             addOption("--no-exec")
@@ -237,12 +250,18 @@ class YoutubeDlMediaEngine(
                 workDir.mkdirs()
                 val outTemplate = File(workDir, "media_%(id)s.%(ext)s").absolutePath
 
+                val metaCacheRoot = runCatching { File(appContext.cacheDir, "grabox_meta").canonicalFile }.getOrNull()
                 val cachedInfoFile = job.cachedInfoJsonPath
                     ?.let { File(it) }
-                    ?.takeIf {
-                        it.exists() &&
-                            it.length() > 0L &&
-                            (System.currentTimeMillis() - it.lastModified()) < INFO_CACHE_MAX_AGE_MS
+                    ?.takeIf { file ->
+                        val canonicalMeta = runCatching { file.canonicalFile }.getOrNull()
+                        val insideMetaDir = metaCacheRoot != null &&
+                            canonicalMeta != null &&
+                            canonicalMeta.path.startsWith(metaCacheRoot.path + File.separator)
+                        insideMetaDir &&
+                            file.exists() &&
+                            file.length() > 0L &&
+                            (System.currentTimeMillis() - file.lastModified()) < INFO_CACHE_MAX_AGE_MS
                     }
 
                 onProgress(0f, JobStatus.DOWNLOADING, "Memulai unduhan dari ${job.platform.displayName}...")
@@ -528,29 +547,21 @@ class YoutubeDlMediaEngine(
         }.getOrNull()
         if (mmrDuration != null && mmrDuration > 0L) return mmrDuration
 
-        val infoOut = runCatching {
-            val proc = ProcessBuilder(listOf(ffmpegBin.absolutePath, "-hide_banner", "-i", file.absolutePath)).apply {
-                environment()["LD_LIBRARY_PATH"] = ldLibPath
-                redirectErrorStream(true)
-            }.start()
-            val text = proc.inputStream.bufferedReader().readText()
-            proc.waitFor()
-            text
-        }.getOrNull().orEmpty()
+        val infoOut = runProcessWithTimeout(
+            cmd = listOf(ffmpegBin.absolutePath, "-hide_banner", "-i", file.absolutePath),
+            ldLibPath = ldLibPath,
+            timeoutSeconds = 12L
+        ).second
 
         return parseFfmpegDurationMs(infoOut)
     }
 
     private fun hasAudioStream(ffmpegBin: File, ldLibPath: String, file: File): Boolean {
-        val infoOut = runCatching {
-            val proc = ProcessBuilder(listOf(ffmpegBin.absolutePath, "-hide_banner", "-i", file.absolutePath)).apply {
-                environment()["LD_LIBRARY_PATH"] = ldLibPath
-                redirectErrorStream(true)
-            }.start()
-            val text = proc.inputStream.bufferedReader().readText()
-            proc.waitFor()
-            text
-        }.getOrNull().orEmpty()
+        val infoOut = runProcessWithTimeout(
+            cmd = listOf(ffmpegBin.absolutePath, "-hide_banner", "-i", file.absolutePath),
+            ldLibPath = ldLibPath,
+            timeoutSeconds = 12L
+        ).second
         return infoOut.contains("Audio:")
     }
 
@@ -834,26 +845,60 @@ class YoutubeDlMediaEngine(
         ldLibPath: String,
         expectedOutput: File
     ): Boolean {
+        val (exitCode, _) = runProcessWithTimeout(cmd = cmd, ldLibPath = ldLibPath, timeoutSeconds = 90L)
+        return exitCode == 0 && expectedOutput.exists() && expectedOutput.length() > 0L
+    }
+
+    private fun runProcessWithTimeout(
+        cmd: List<String>,
+        ldLibPath: String?,
+        timeoutSeconds: Long
+    ): Pair<Int, String> {
         return runCatching {
             val process = ProcessBuilder(cmd).apply {
-                environment()["LD_LIBRARY_PATH"] = ldLibPath
+                if (!ldLibPath.isNullOrBlank()) {
+                    environment()["LD_LIBRARY_PATH"] = ldLibPath
+                }
                 redirectErrorStream(true)
             }.start()
-            process.inputStream.bufferedReader().readText()
-            val exitCode = process.waitFor()
-            exitCode == 0 && expectedOutput.exists() && expectedOutput.length() > 0L
-        }.getOrDefault(false)
+            val outBuffer = StringBuilder(4096)
+            val readerThread = Thread {
+                runCatching {
+                    process.inputStream.bufferedReader().use { reader ->
+                        val chunk = CharArray(2048)
+                        while (true) {
+                            val read = reader.read(chunk)
+                            if (read <= 0) break
+                            if (outBuffer.length < 64_000) {
+                                outBuffer.append(chunk, 0, minOf(read, 64_000 - outBuffer.length))
+                            }
+                        }
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                readerThread.join(300L)
+                return@runCatching -1 to outBuffer.toString()
+            }
+            readerThread.join(500L)
+            process.exitValue() to outBuffer.toString()
+        }.getOrDefault(-1 to "")
     }
 
     private fun downloadCoverImageToTemp(urlString: String?, workDir: File): File? {
-        val initialUrl = urlString?.takeIf { it.startsWith("https://") } ?: return null
+        val initialUrl = urlString?.takeIf { AudioWaveformExtractor.isSafeHttpsStreamUrl(it) } ?: return null
         val rawFile = File(workDir, "cover_dl_${System.currentTimeMillis()}.tmp")
         return runCatching {
             var currentUrl: String = initialUrl
             var connection: HttpURLConnection? = null
             try {
                 repeat(4) { hop ->
-                    if (!currentUrl.startsWith("https://")) return@runCatching null
+                    if (!AudioWaveformExtractor.isSafeHttpsStreamUrl(currentUrl)) return@runCatching null
                     val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                         instanceFollowRedirects = false
                         connectTimeout = 10_000
@@ -866,7 +911,7 @@ class YoutubeDlMediaEngine(
                         val nextLoc = conn.getHeaderField("Location").orEmpty()
                         conn.disconnect()
                         if (nextLoc.isBlank()) return@runCatching null
-                        currentUrl = URL(URL(currentUrl), nextLoc).toString()
+                        currentUrl = runCatching { URI(currentUrl).resolve(nextLoc).toString() }.getOrElse { return@runCatching null }
                     } else if (code in 200..299) {
                         BufferedInputStream(conn.inputStream).use { input ->
                             rawFile.outputStream().use { out ->
@@ -960,6 +1005,7 @@ class YoutubeDlMediaEngine(
         }
 
         return request.apply {
+            addOption("--ignore-config")
             addOption("--no-warnings")
             addOption("--no-exec")
             addOption("--no-mtime")
@@ -1079,21 +1125,35 @@ class YoutubeDlMediaEngine(
         return runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull()
     }
 
+    override fun getEngineStatus(): EngineStatusInfo = cachedEngineStatus.get()
+
     override suspend fun updateExtractor(): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             ensureInitialized().getOrThrow()
-            val status = engineLock.write {
+            val ytdlpStatus = engineLock.write {
+                repairMissingNativePackagesLocked()
                 YoutubeDL.getInstance().updateYoutubeDL(
                     appContext,
                     YoutubeDL.UpdateChannel._STABLE
                 )
             }
+            val upstreamBundle = checkStableUpstreamNativeBundleVersion()
             markAutoUpdateChecked()
-            val currentVer = getExtractorVersion()?.let { " (v$it)" }.orEmpty()
-            when (status) {
-                YoutubeDL.UpdateStatus.DONE -> "Engine yt-dlp diperbarui ke versi stable terbaru$currentVer."
-                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "Engine yt-dlp sudah versi stable terbaru$currentVer."
-                null -> "Pembaruan engine yt-dlp selesai$currentVer."
+            val snapshot = refreshEngineStatusSnapshot(upstreamBundle)
+            val ytdlpVer = snapshot.ytDlpVersion?.let { "v$it" } ?: "terbaru"
+            val ffmpegVer = snapshot.ffmpegVersion?.let { "FFmpeg v$it" } ?: "FFmpeg"
+            val otherVer = listOfNotNull(
+                snapshot.pythonVersion?.let { "Python $it" },
+                snapshot.quickJsVersion?.let { "QuickJS $it" }
+            ).joinToString(" · ")
+            val runtimeNote = listOf(ffmpegVer, otherVer).filter { it.isNotBlank() }.joinToString(" · ")
+            when {
+                ytdlpStatus == YoutubeDL.UpdateStatus.DONE ->
+                    "Engine diperbarui ke rilis stabil: yt-dlp $ytdlpVer · $runtimeNote."
+                snapshot.hasNewerUpstreamBundle && upstreamBundle != null ->
+                    "yt-dlp $ytdlpVer & $runtimeNote aktif. Bundel FFmpeg v$upstreamBundle tersedia di rilis APK terbaru."
+                else ->
+                    "Semua engine di rilis stabil terbaru: yt-dlp $ytdlpVer · $runtimeNote."
             }
         }
     }
@@ -1106,6 +1166,7 @@ class YoutubeDlMediaEngine(
         val lastCheck = prefs.getLong(KEY_LAST_AUTO_UPDATE_MS, 0L)
         if ((System.currentTimeMillis() - lastCheck) < AUTO_UPDATE_INTERVAL_MS) {
             autoUpdateAttempted.set(true)
+            refreshEngineStatusSnapshot()
             return@withContext Result.success(false)
         }
         // Let immediate user interaction (paste + Periksa) run unblocked before holding write lock
@@ -1119,16 +1180,125 @@ class YoutubeDlMediaEngine(
             autoUpdateAttempted.set(true)
             runCatching {
                 ensureInitialized().getOrThrow()
+                repairMissingNativePackagesLocked()
                 val status = YoutubeDL.getInstance().updateYoutubeDL(
                     appContext,
                     YoutubeDL.UpdateChannel._STABLE
                 )
+                val upstreamBundle = runCatching { checkStableUpstreamNativeBundleVersion() }.getOrNull()
                 markAutoUpdateChecked()
+                refreshEngineStatusSnapshot(upstreamBundle)
                 status == YoutubeDL.UpdateStatus.DONE
             }
         } finally {
             lock.unlock()
         }
+    }
+
+    private fun areNativePackagesPresent(): Boolean {
+        val baseDir = File(appContext.noBackupFilesDir, "youtubedl-android")
+        val ffLibDir = File(baseDir, "packages/ffmpeg/usr/lib")
+        val pyLibDir = File(baseDir, "packages/python/usr/lib")
+        val certPem = File(baseDir, "packages/python/usr/etc/tls/cert.pem")
+        val ytdlpBin = File(baseDir, "yt-dlp/yt-dlp")
+        val binDir = File(appContext.applicationInfo.nativeLibraryDir)
+        return File(binDir, "libffmpeg.so").exists() &&
+            File(binDir, "libqjs.so").exists() &&
+            ffLibDir.listFiles()?.isNotEmpty() == true &&
+            pyLibDir.listFiles()?.isNotEmpty() == true &&
+            certPem.exists() && certPem.length() > 0L &&
+            ytdlpBin.exists() && ytdlpBin.length() > 0L
+    }
+
+    private fun purgeBrokenNativePackageDirsLocked() {
+        val baseDir = File(appContext.noBackupFilesDir, "youtubedl-android")
+        val ffDir = File(baseDir, "packages/ffmpeg")
+        val ffLibDir = File(ffDir, "usr/lib")
+        if (ffDir.exists() && ffLibDir.listFiles().isNullOrEmpty()) {
+            ffDir.deleteRecursively()
+        }
+        val pyDir = File(baseDir, "packages/python")
+        val pyLibDir = File(pyDir, "usr/lib")
+        val certPem = File(pyDir, "usr/etc/tls/cert.pem")
+        if (pyDir.exists() && (pyLibDir.listFiles().isNullOrEmpty() || !certPem.exists() || certPem.length() == 0L)) {
+            pyDir.deleteRecursively()
+        }
+    }
+
+    private fun repairMissingYtdlpLocked() {
+        val baseDir = File(appContext.noBackupFilesDir, "youtubedl-android")
+        val pyDir = File(baseDir, "packages/python")
+        val pyLibDir = File(pyDir, "usr/lib")
+        val certPem = File(pyDir, "usr/etc/tls/cert.pem")
+        if (pyLibDir.listFiles().isNullOrEmpty() || !certPem.exists() || certPem.length() == 0L) {
+            runCatching { YoutubeDL.getInstance().initPython(appContext, pyDir) }
+        }
+        val ytdlpDir = File(baseDir, "yt-dlp")
+        val ytdlpBin = File(ytdlpDir, "yt-dlp")
+        if (!ytdlpBin.exists() || ytdlpBin.length() == 0L) {
+            runCatching { YoutubeDL.getInstance().init_ytdlp(appContext, ytdlpDir) }
+        }
+    }
+
+    private fun repairMissingNativePackagesLocked() {
+        repairMissingYtdlpLocked()
+    }
+
+    private fun checkStableUpstreamNativeBundleVersion(): String? {
+        val ffLatest = AppReleaseChecker.fetchLatestStableMavenVersion(MAVEN_FFMPEG_METADATA_URL)
+        val libLatest = AppReleaseChecker.fetchLatestStableMavenVersion(MAVEN_LIBRARY_METADATA_URL)
+        val candidates = listOfNotNull(ffLatest, libLatest)
+        if (candidates.isEmpty()) return null
+        var best = candidates.first()
+        for (c in candidates.drop(1)) {
+            if (AppReleaseChecker.isVersionNewer(c, best)) {
+                best = c
+            }
+        }
+        return best
+    }
+
+    private fun refreshEngineStatusSnapshot(upstreamBundle: String? = cachedEngineStatus.get().upstreamEngineBundleVersion): EngineStatusInfo {
+        val ytVer = getExtractorVersion()
+        val ffmpegVer = probeFfmpegVersion()
+        val pythonVer = probePythonVersion()
+        val quickJsVer = probeQuickJsVersion()
+        val hasNewerBundle = upstreamBundle != null &&
+            AppReleaseChecker.isVersionNewer(upstreamBundle, BUNDLED_ENGINE_ARTIFACT_VERSION)
+        val updated = EngineStatusInfo(
+            ytDlpVersion = ytVer,
+            ffmpegVersion = ffmpegVer,
+            pythonVersion = pythonVer,
+            quickJsVersion = quickJsVer,
+            upstreamEngineBundleVersion = upstreamBundle,
+            hasNewerUpstreamBundle = hasNewerBundle
+        )
+        cachedEngineStatus.set(updated)
+        return updated
+    }
+
+    private fun probeFfmpegVersion(): String? {
+        val (ffmpegBin, ldLibPath) = resolveFfmpegEnv() ?: return null
+        val (_, out) = runProcessWithTimeout(listOf(ffmpegBin.absolutePath, "-version"), ldLibPath, 5L)
+        return Regex("""ffmpeg version\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)""").find(out)?.groupValues?.getOrNull(1)
+    }
+
+    private fun probePythonVersion(): String? {
+        val binDir = File(appContext.applicationInfo.nativeLibraryDir)
+        val pyBin = File(binDir, "libpython.so").takeIf { it.exists() } ?: return null
+        val packagesDir = File(appContext.noBackupFilesDir, "youtubedl-android/packages")
+        val ldLibPath = listOf(
+            File(packagesDir, "python/usr/lib"),
+            File(packagesDir, "ffmpeg/usr/lib")
+        ).joinToString(":") { it.absolutePath }
+        val (_, out) = runProcessWithTimeout(listOf(pyBin.absolutePath, "--version"), ldLibPath, 5L)
+        return Regex("""Python\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)""").find(out)?.groupValues?.getOrNull(1)
+    }
+
+    private fun probeQuickJsVersion(): String? {
+        val qjsBin = File(appContext.applicationInfo.nativeLibraryDir, "libqjs.so").takeIf { it.exists() } ?: return null
+        val (_, out) = runProcessWithTimeout(listOf(qjsBin.absolutePath, "-h"), null, 5L)
+        return Regex("""QuickJS version\s+([^\s\r\n]+)""").find(out)?.groupValues?.getOrNull(1)
     }
 
     private fun markAutoUpdateChecked() {
@@ -1349,12 +1519,13 @@ class YoutubeDlMediaEngine(
     }
 
     private fun pickBestThumbnail(obj: JSONObject): String? {
-        val direct = obj.optNonNullString("thumbnail", "").takeIf { it.startsWith("https://") }
+        val direct = obj.optNonNullString("thumbnail", "")
+            .takeIf { AudioWaveformExtractor.isSafeHttpsStreamUrl(it) }
         if (direct != null) return direct
         val thumbs = obj.optJSONArray("thumbnails") ?: return null
         for (i in thumbs.length() - 1 downTo 0) {
             val url = thumbs.optJSONObject(i)?.optNonNullString("url", "").orEmpty()
-            if (url.startsWith("https://")) return url
+            if (AudioWaveformExtractor.isSafeHttpsStreamUrl(url)) return url
         }
         return null
     }
@@ -1376,6 +1547,11 @@ class YoutubeDlMediaEngine(
         const val INFO_CACHE_MAX_AGE_MS = 20L * 60L * 1000L
         const val SESSION_PREVIEW_CACHE_MS = 5L * 60L * 1000L
         const val AUTO_UPDATE_INTERVAL_MS = 6L * 60L * 60L * 1000L
+        const val BUNDLED_ENGINE_ARTIFACT_VERSION = "0.18.1"
+        const val MAVEN_FFMPEG_METADATA_URL =
+            "https://repo1.maven.org/maven2/io/github/junkfood02/youtubedl-android/ffmpeg/maven-metadata.xml"
+        const val MAVEN_LIBRARY_METADATA_URL =
+            "https://repo1.maven.org/maven2/io/github/junkfood02/youtubedl-android/library/maven-metadata.xml"
         const val ENGINE_PREFS = "grabox_engine_prefs"
         const val KEY_LAST_AUTO_UPDATE_MS = "last_auto_update_check_ms"
         const val MIN_EXPECTED_YOUTUBE_HD_HEIGHT = 360
@@ -1897,10 +2073,20 @@ class YoutubeDlMediaEngine(
                 filters += "volume=0"
             } else if (clampedVol != 100) {
                 val gain = MediaEditConfig.linearGainForPercent(clampedVol)
-                filters += String.format(Locale.US, "volume=%.2f", gain)
                 if (clampedVol > 100) {
-                    // Preserve lossless headroom during boost with soft true-peak limiter in 32-bit float
-                    filters += "alimiter=limit=0.98:attack=5:release=50:level=0"
+                    val boostFraction = (clampedVol - 100) / 100.0
+                    val ratio = 1.2 + (boostFraction * 0.8)
+                    // Run in 32-bit float with gentle soft-knee RMS leveling and program-adaptive lookahead true-peak ceiling (-1.2 dBFS)
+                    filters += "aformat=sample_fmts=fltp"
+                    filters += String.format(
+                        Locale.US,
+                        "acompressor=threshold=-18dB:ratio=%.2f:attack=15:release=220:knee=8:detection=rms",
+                        ratio
+                    )
+                    filters += String.format(Locale.US, "volume=%.2f", gain)
+                    filters += "alimiter=limit=0.87:attack=10:release=260:asc=1:asc_level=0.8:level=0"
+                } else {
+                    filters += String.format(Locale.US, "volume=%.2f", gain)
                 }
             }
 
@@ -1947,14 +2133,18 @@ class YoutubeDlMediaEngine(
                 clipDurationMs = clipDurMs,
                 resetPts = needsTrim && norm.trimStartMs > 0L
             )
+            add("-af")
             if (filterChain != null) {
-                add("-af")
-                add(filterChain)
+                add("$filterChain,aresample=resampler=soxr:osr=44100")
+            } else {
+                add("aresample=resampler=soxr:osr=44100")
             }
             add("-c:a")
             add("libmp3lame")
             add("-b:a")
             add("${audioKbps}k")
+            add("-q:a")
+            add("0")
             add("-ar")
             add("44100")
             add(outputFile.absolutePath)
@@ -2063,7 +2253,7 @@ class YoutubeDlMediaEngine(
                         val f = formats.optJSONObject(i) ?: continue
                         if (f.optBoolean("has_drm", false)) continue
                         val url = f.optString("url").trim()
-                        if (!url.startsWith("https://")) continue
+                        if (!AudioWaveformExtractor.isSafeHttpsStreamUrl(url)) continue
                         val ext = f.optNonNullString("ext", "").lowercase(Locale.US)
                         val vcodec = f.optNonNullString("vcodec", "unknown").lowercase(Locale.US)
                         // Skip image storyboards / thumbnails so video preview never renders a static sheet
@@ -2136,7 +2326,7 @@ class YoutubeDlMediaEngine(
 
             val topUrl = (entry ?: root).optString("url").trim()
                 .takeIf { url ->
-                    url.startsWith("https://") &&
+                    AudioWaveformExtractor.isSafeHttpsStreamUrl(url) &&
                         !url.endsWith(".jpg", ignoreCase = true) &&
                         !url.endsWith(".png", ignoreCase = true) &&
                         !url.endsWith(".webp", ignoreCase = true)

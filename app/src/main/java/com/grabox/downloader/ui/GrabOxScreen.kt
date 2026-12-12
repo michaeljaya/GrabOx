@@ -38,6 +38,8 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -102,10 +104,12 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -120,7 +124,9 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
@@ -130,6 +136,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -149,6 +156,7 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.grabox.downloader.BuildConfig
 import com.grabox.downloader.R
+import com.grabox.downloader.domain.AppReleaseChecker
 import com.grabox.downloader.domain.AudioBitrate
 import com.grabox.downloader.domain.DownloadJob
 import com.grabox.downloader.domain.FilenameSanitizer
@@ -212,6 +220,7 @@ fun GrabOxScreen(
     onOpenMedia: (DownloadJob) -> Unit,
     onToggleTheme: () -> Unit,
     onUpdateEngine: () -> Unit,
+    onRefreshUpdateStatus: () -> Unit,
     onDismissBanner: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
@@ -242,6 +251,7 @@ fun GrabOxScreen(
             topBar = {
                 GrabOxTopBar(
                     isDarkTheme = state.isDarkTheme,
+                    hasAppUpdate = state.appUpdateInfo != null,
                     onToggleTheme = onToggleTheme,
                     onOpenInfo = { showInfoSheet = true }
                 )
@@ -495,7 +505,7 @@ fun GrabOxScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(if (imeBottomPx > 0) 140.dp else 16.dp))
+                    Spacer(modifier = Modifier.height(if (imeBottomPx > 0) 200.dp else 16.dp))
                 }
                 }
 
@@ -545,11 +555,16 @@ fun GrabOxScreen(
     }
 
     if (showInfoSheet) {
+        LaunchedEffect(Unit) {
+            onRefreshUpdateStatus()
+        }
         ModalBottomSheet(
             onDismissRequest = { showInfoSheet = false },
             containerColor = colors.surface,
             contentColor = colors.textPrimary
         ) {
+            val updateInfo = state.appUpdateInfo
+            val engineStatus = state.engineStatus
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -591,29 +606,61 @@ fun GrabOxScreen(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                         )
                     }
+                    if (updateInfo != null) {
+                        Surface(
+                            color = colors.errorPrimary,
+                            shape = CircleShape
+                        ) {
+                            Text(
+                                text = "Rilis Baru ${updateInfo.tagName}",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontFeatureSettings = "tnum"
+                                ),
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
                 }
                 Text(
                     text = "Unduh MP3 dan MP4 dari YouTube, Instagram, TikTok, X, Facebook, Pinterest, Dailymotion, dan Twitch langsung di perangkat.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.textSecondary
                 )
-                val engineStatusText = state.extractorVersion?.let {
-                    "yt-dlp v$it · Pembaruan otomatis aktif"
-                } ?: "yt-dlp · Pembaruan otomatis aktif"
+                val engineParts = buildList {
+                    val ytVer = engineStatus.ytDlpVersion ?: state.extractorVersion
+                    add(ytVer?.let { "yt-dlp v$it" } ?: "yt-dlp")
+                    add(engineStatus.ffmpegVersion?.let { "FFmpeg v$it" } ?: "FFmpeg")
+                    engineStatus.pythonVersion?.let { add("Python $it") }
+                    engineStatus.quickJsVersion?.let { add("QuickJS $it") }
+                }
                 Text(
-                    text = engineStatusText,
+                    text = "${engineParts.joinToString(" · ")}\nSinkronisasi rilis stabil otomatis aktif",
                     style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                     color = colors.accentPrimary,
                     fontWeight = FontWeight.Medium
                 )
+                if (updateInfo != null) {
+                    Text(
+                        text = "Pembaruan APK versi ${updateInfo.tagName} telah tersedia.",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        color = colors.onError
+                    )
+                }
                 val uriHandler = LocalUriHandler.current
                 TactileTintedButton(
-                    label = "Rilis Aplikasi",
+                    label = if (updateInfo != null) "Rilis Aplikasi · ${updateInfo.tagName}" else "Rilis Aplikasi",
                     iconRes = R.drawable.ic_open_external,
+                    showBadgeDot = updateInfo != null,
                     onClick = {
+                        val targetUri = AppReleaseChecker.sanitizeReleasePageUrl(updateInfo?.releaseUrl)
                         showInfoSheet = false
                         runCatching {
-                            uriHandler.openUri("https://github.com/michaeljaya/GrabOx/releases")
+                            uriHandler.openUri(targetUri)
                         }
                     },
                     modifier = Modifier.fillMaxWidth()
@@ -635,6 +682,7 @@ fun GrabOxScreen(
 @Composable
 private fun GrabOxTopBar(
     isDarkTheme: Boolean,
+    hasAppUpdate: Boolean,
     onToggleTheme: () -> Unit,
     onOpenInfo: () -> Unit
 ) {
@@ -674,17 +722,34 @@ private fun GrabOxTopBar(
                 shape = CircleShape,
                 modifier = Modifier.clip(CircleShape)
             ) {
-                IconButton(
-                    onClick = onOpenInfo,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Info,
-                        contentDescription = "Info dan pembaruan engine",
-                        tint = colors.textPrimary
-                    )
+                Box(modifier = Modifier.size(48.dp)) {
+                    IconButton(
+                        onClick = onOpenInfo,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Info,
+                            contentDescription = if (hasAppUpdate) {
+                                "Info dan pembaruan rilis baru tersedia"
+                            } else {
+                                "Info dan pembaruan engine"
+                            },
+                            tint = colors.textPrimary
+                        )
+                    }
+                    if (hasAppUpdate) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 8.dp, end = 8.dp)
+                                .size(11.dp)
+                                .background(colors.surface, CircleShape)
+                                .padding(1.5.dp)
+                                .background(colors.errorPrimary, CircleShape)
+                        )
+                    }
                 }
             }
 
@@ -1979,33 +2044,57 @@ private fun MetadataInputField(
     val colors = LocalGrabOxColors.current
     val density = LocalDensity.current
     val localFocusManager = LocalFocusManager.current
-    val keyboardController = LocalSoftwareKeyboardController.current
+    val localView = LocalView.current
     val imeBottomPx = LocalImeBottomPx.current
     val viewportHeightPx = LocalViewportHeightPx.current
     val focusRequester = remember { FocusRequester() }
     val bringIntoViewRequester = remember { BringIntoViewRequester() }
     var fieldSizePx by remember { mutableStateOf(IntSize.Zero) }
+    var fieldTopWindowPx by remember { mutableFloatStateOf(0f) }
+    var fieldBottomWindowPx by remember { mutableFloatStateOf(0f) }
     var isFieldFocused by remember { mutableStateOf(false) }
+    var focusBringToken by remember { mutableIntStateOf(0) }
+    val isImeVisible = imeBottomPx > 0
+    val latestImeBottomPx by rememberUpdatedState(imeBottomPx)
+    val latestViewportHeightPx by rememberUpdatedState(viewportHeightPx)
 
-    // Bring into view once when focused so selection pin dragging never gets yanked mid-gesture
-    LaunchedEffect(isFieldFocused) {
+    // Scroll reliably into view when focus begins, IME opens, or field sits near/under IME without disrupting pin drags
+    LaunchedEffect(isFieldFocused, isImeVisible, focusBringToken) {
         if (!isFieldFocused) return@LaunchedEffect
-        val padCapPx = with(density) { 140.dp.toPx() }
-        delay(220L)
+        val topPadCapPx = with(density) { 24.dp.toPx() }
+        val bottomPadCapPx = with(density) { 112.dp.toPx() }
+        var lastIme = latestImeBottomPx
+        if (lastIme == 0) {
+            delay(160L)
+            lastIme = latestImeBottomPx
+        }
+        var stableFrames = 0
+        var ticks = 0
+        while (ticks < 14) {
+            ticks++
+            delay(36L)
+            val currentIme = latestImeBottomPx
+            if (currentIme == lastIme && currentIme > 0) {
+                stableFrames++
+                if (stableFrames >= 2) break
+            } else {
+                stableFrames = 0
+                lastIme = currentIme
+            }
+        }
+        // Let expanded IME spacer & imePadding finish laying out before computing target rect
+        withFrameNanos { }
         val targetW = fieldSizePx.width.toFloat().coerceAtLeast(1f)
         val targetH = fieldSizePx.height.toFloat().coerceAtLeast(1f)
-        val availableMargin = (viewportHeightPx - targetH).coerceAtLeast(0f)
-        val safePad = if (availableMargin > 0f) {
-            (availableMargin * 0.45f).coerceAtMost(padCapPx)
-        } else {
-            0f
-        }
+        val availableMargin = (latestViewportHeightPx - targetH).coerceAtLeast(0f)
+        val topPad = minOf(topPadCapPx, availableMargin * 0.2f)
+        val bottomPad = minOf(bottomPadCapPx, (availableMargin - topPad).coerceAtLeast(0f))
         bringIntoViewRequester.bringIntoView(
             Rect(
                 left = 0f,
-                top = -safePad,
+                top = -topPad,
                 right = targetW,
-                bottom = targetH + safePad
+                bottom = targetH + bottomPad
             )
         )
     }
@@ -2014,7 +2103,12 @@ private fun MetadataInputField(
         modifier = Modifier
             .fillMaxWidth()
             .bringIntoViewRequester(bringIntoViewRequester)
-            .onSizeChanged { fieldSizePx = it },
+            .onSizeChanged { fieldSizePx = it }
+            .onGloballyPositioned { coords ->
+                val win = coords.boundsInWindow()
+                fieldTopWindowPx = win.top
+                fieldBottomWindowPx = win.bottom
+            },
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Row(
@@ -2074,8 +2168,25 @@ private fun MetadataInputField(
                         .weight(1f)
                         .padding(vertical = 10.dp)
                         .focusRequester(focusRequester)
+                        .pointerInput(Unit) {
+                            val clearMarginPx = with(density) { 24.dp.toPx() }
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                val visibleRect = android.graphics.Rect()
+                                localView.getWindowVisibleDisplayFrame(visibleRect)
+                                val obscuredByViewport = fieldBottomWindowPx > (visibleRect.bottom - clearMarginPx) ||
+                                    fieldTopWindowPx < visibleRect.top
+                                if (!isFieldFocused || !isImeVisible || obscuredByViewport) {
+                                    focusBringToken++
+                                }
+                            }
+                        }
                         .onFocusChanged { focusState ->
+                            val wasFocused = isFieldFocused
                             isFieldFocused = focusState.isFocused
+                            if (focusState.isFocused && !wasFocused) {
+                                focusBringToken++
+                            }
                         },
                     decorationBox = { innerTextField ->
                         Box(
@@ -2451,7 +2562,8 @@ private fun TactileTintedButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    iconRes: Int? = null
+    iconRes: Int? = null,
+    showBadgeDot: Boolean = false
 ) {
     val colors = LocalGrabOxColors.current
     val interactionSource = remember { MutableInteractionSource() }
@@ -2495,6 +2607,14 @@ private fun TactileTintedButton(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+        if (showBadgeDot) {
+            Spacer(modifier = Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .size(9.dp)
+                    .background(colors.errorPrimary, CircleShape)
+            )
+        }
     }
 }
 

@@ -201,4 +201,14 @@ class AudioWaveformExtractorTest {
             )
         )
     }
+
+    @Test
+    fun `rejects local internal ipv4 and credentialed stream urls`() {
+        assertFalse(AudioWaveformExtractor.isSafeHttpsStreamUrl("https://localhost/stream.mp4"))
+        assertFalse(AudioWaveformExtractor.isSafeHttpsStreamUrl("https://service.local/stream.mp4"))
+        assertFalse(AudioWaveformExtractor.isSafeHttpsStreamUrl("https://metadata.internal/stream.mp4"))
+        assertFalse(AudioWaveformExtractor.isSafeHttpsStreamUrl("https://192.168.1.10/stream.mp4"))
+        assertFalse(AudioWaveformExtractor.isSafeHttpsStreamUrl("https://user:pass@cdn.example.com/a.mp4"))
+        assertTrue(AudioWaveformExtractor.isSafeHttpsStreamUrl("https://rr2.googlevideo.com/videoplayback"))
+    }
 }

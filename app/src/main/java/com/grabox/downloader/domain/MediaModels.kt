@@ -122,7 +122,7 @@ data class MediaEditConfig(
         const val MIN_TRIM_MS = 1_000L
         const val MAX_FADE_SECONDS = 10
         const val MAX_VOLUME_PERCENT = 200
-        const val MAX_BOOST_DB = 12.0
+        const val MAX_BOOST_DB = 9.0
 
         fun boostDbForPercent(volumePercent: Int): Double {
             val clamped = volumePercent.coerceIn(0, MAX_VOLUME_PERCENT)

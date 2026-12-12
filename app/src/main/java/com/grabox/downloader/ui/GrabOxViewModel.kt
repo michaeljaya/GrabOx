@@ -13,11 +13,15 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.grabox.downloader.BuildConfig
 import com.grabox.downloader.data.AudioWaveformExtractor
 import com.grabox.downloader.data.DownloadHistoryStore
 import com.grabox.downloader.data.MediaStoreSaver
+import com.grabox.downloader.domain.AppReleaseChecker
+import com.grabox.downloader.domain.AppUpdateInfo
 import com.grabox.downloader.domain.AudioBitrate
 import com.grabox.downloader.domain.DownloadJob
+import com.grabox.downloader.domain.EngineStatusInfo
 import com.grabox.downloader.domain.ErrorMapper
 import com.grabox.downloader.domain.FilenameSanitizer
 import com.grabox.downloader.domain.GrabOxErrorCode
@@ -89,7 +93,9 @@ data class GrabOxUiState(
     val jobs: List<DownloadJob> = emptyList(),
     val isUpdatingEngine: Boolean = false,
     val engineBannerMessage: String? = null,
-    val extractorVersion: String? = null
+    val extractorVersion: String? = null,
+    val engineStatus: EngineStatusInfo = EngineStatusInfo(),
+    val appUpdateInfo: AppUpdateInfo? = null
 )
 
 class GrabOxViewModel(
@@ -120,22 +126,33 @@ class GrabOxViewModel(
     private val waveformCache = ConcurrentHashMap<String, WaveformState>()
     private var metadataJob: Job? = null
     private var waveformJob: Job? = null
+    private var releaseCheckJob: Job? = null
+    @Volatile
+    private var lastReleaseCheckMs: Long = 0L
 
     init {
         cleanupStaleWorkDirs()
         viewModelScope.launch {
             val initResult = mediaEngine.ensureInitialized()
             if (initResult.isSuccess) {
-                _uiState.update { it.copy(extractorVersion = mediaEngine.getExtractorVersion()) }
+                val statusSnap = mediaEngine.getEngineStatus()
+                _uiState.update {
+                    it.copy(
+                        extractorVersion = statusSnap.ytDlpVersion ?: mediaEngine.getExtractorVersion(),
+                        engineStatus = statusSnap
+                    )
+                }
                 val autoResult = mediaEngine.autoUpdateStableIfNeeded()
                 autoResult.onSuccess { updated ->
-                    val latestVersion = mediaEngine.getExtractorVersion()
+                    val latestStatus = mediaEngine.getEngineStatus()
+                    val latestVersion = latestStatus.ytDlpVersion ?: mediaEngine.getExtractorVersion()
                     _uiState.update { state ->
                         state.copy(
                             extractorVersion = latestVersion ?: state.extractorVersion,
+                            engineStatus = latestStatus,
                             engineBannerMessage = if (updated) {
                                 val verText = latestVersion?.let { " (v$it)" }.orEmpty()
-                                "Engine yt-dlp otomatis diperbarui ke versi stable$verText."
+                                "Engine yt-dlp & dependensi stabil otomatis diperbarui$verText."
                             } else {
                                 state.engineBannerMessage
                             }
@@ -144,6 +161,7 @@ class GrabOxViewModel(
                 }
             }
         }
+        checkForAppReleaseUpdate(force = true)
     }
 
     fun onUrlInputChanged(value: TextFieldValue) {
@@ -799,19 +817,53 @@ class GrabOxViewModel(
         if (_uiState.value.isUpdatingEngine) return
         viewModelScope.launch {
             _uiState.update {
-                it.copy(isUpdatingEngine = true, engineBannerMessage = "Memeriksa pembaruan yt-dlp stable...")
+                it.copy(isUpdatingEngine = true, engineBannerMessage = "Memeriksa pembaruan rilis stabil engine & aplikasi...")
             }
             val result = mediaEngine.updateExtractor()
-            val refreshedVersion = mediaEngine.getExtractorVersion()
+            val statusSnap = mediaEngine.getEngineStatus()
+            val refreshedVersion = statusSnap.ytDlpVersion ?: mediaEngine.getExtractorVersion()
+            val appReleaseRes = withContext(Dispatchers.IO) {
+                AppReleaseChecker.fetchLatestApkUpdate(BuildConfig.VERSION_NAME)
+            }
+            lastReleaseCheckMs = System.currentTimeMillis()
+            val foundUpdate = appReleaseRes.getOrNull()
             _uiState.update { state ->
+                val resolvedUpdate = if (appReleaseRes.isSuccess) foundUpdate else state.appUpdateInfo
+                val bannerText = result.fold(
+                    onSuccess = { msg ->
+                        if (resolvedUpdate != null) {
+                            "$msg · Versi aplikasi ${resolvedUpdate.tagName} tersedia."
+                        } else {
+                            msg
+                        }
+                    },
+                    onFailure = { "Gagal memperbarui engine saat ini. Coba lagi nanti." }
+                )
                 state.copy(
                     isUpdatingEngine = false,
                     extractorVersion = refreshedVersion ?: state.extractorVersion,
-                    engineBannerMessage = result.fold(
-                        onSuccess = { msg -> msg },
-                        onFailure = { "Gagal memperbarui yt-dlp saat ini. Coba lagi nanti." }
-                    )
+                    engineStatus = statusSnap,
+                    appUpdateInfo = resolvedUpdate,
+                    engineBannerMessage = bannerText
                 )
+            }
+        }
+    }
+
+    fun refreshUpdateStatus() {
+        checkForAppReleaseUpdate(force = false)
+    }
+
+    private fun checkForAppReleaseUpdate(force: Boolean) {
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastReleaseCheckMs) < 15_000L) return
+        if (releaseCheckJob?.isActive == true) return
+        releaseCheckJob = viewModelScope.launch(Dispatchers.IO) {
+            val res = AppReleaseChecker.fetchLatestApkUpdate(BuildConfig.VERSION_NAME)
+            lastReleaseCheckMs = System.currentTimeMillis()
+            if (res.isSuccess) {
+                val info = res.getOrNull()
+                _uiState.update { it.copy(appUpdateInfo = info) }
             }
         }
     }
@@ -822,14 +874,17 @@ class GrabOxViewModel(
 
     fun openDownloadedMedia(context: Context, job: DownloadJob) {
         val uriString = job.outputUriString ?: return
-        val rawUri = Uri.parse(uriString)
-        val safeUri = if (rawUri.scheme.equals("file", ignoreCase = true)) {
-            val filePath = rawUri.path ?: return
-            runCatching {
-                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(filePath))
-            }.getOrNull() ?: return
-        } else {
-            rawUri
+        val rawUri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return
+        val scheme = rawUri.scheme?.lowercase() ?: return
+        val safeUri = when (scheme) {
+            "file" -> {
+                val filePath = rawUri.path ?: return
+                runCatching {
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", File(filePath))
+                }.getOrNull() ?: return
+            }
+            "content" -> rawUri
+            else -> return
         }
         val viewIntent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(safeUri, job.outputFormat.mimeType)

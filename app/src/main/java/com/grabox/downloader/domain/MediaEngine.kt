@@ -13,6 +13,7 @@ interface MediaEngine {
     fun cancelJob(jobId: String)
     fun cancelMetadataFetch()
     fun getExtractorVersion(): String?
+    fun getEngineStatus(): EngineStatusInfo = EngineStatusInfo(ytDlpVersion = getExtractorVersion())
     suspend fun updateExtractor(): Result<String>
     suspend fun autoUpdateStableIfNeeded(): Result<Boolean>
 }

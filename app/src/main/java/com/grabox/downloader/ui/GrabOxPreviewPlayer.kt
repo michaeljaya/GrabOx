@@ -4,9 +4,12 @@ import android.content.Context
 import android.media.AudioAttributes as AndroidAudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.LoudnessEnhancer
+import android.os.Build
 import android.view.LayoutInflater
 import android.view.ViewGroup
+import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -25,6 +28,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -35,6 +40,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -42,6 +49,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,10 +63,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.AudioAttributes
@@ -74,6 +85,7 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.grabox.downloader.R
+import com.grabox.downloader.data.AudioWaveformExtractor
 import com.grabox.downloader.domain.MediaEditConfig
 import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.formatEditTimestamp
@@ -97,6 +109,7 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private var focusRequest: AudioFocusRequest? = null
+    private var dynamicsProcessing: DynamicsProcessing? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var loadedStreamKey: String? = null
 
@@ -149,7 +162,7 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
 
         @OptIn(UnstableApi::class)
         override fun onAudioSessionIdChanged(audioSessionId: Int) {
-            rebuildLoudnessEnhancer(audioSessionId)
+            rebuildAudioEffects(audioSessionId)
         }
 
         override fun onRenderedFirstFrame() {
@@ -179,7 +192,7 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
         onDurationDiscovered: (Long) -> Unit
     ) {
         onDurationDiscoveredCallback = onDurationDiscovered
-        if (streamUrl.isNullOrBlank() || !streamUrl.startsWith("https://")) {
+        if (!AudioWaveformExtractor.isSafeHttpsStreamUrl(streamUrl)) {
             loadedStreamKey = null
             player.stop()
             player.clearMediaItems()
@@ -187,6 +200,7 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
             errorMessage = "Tautan preview aman (HTTPS) belum tersedia untuk media ini. Gunakan kontrol editor manual di bawah."
             return
         }
+        val safeStreamUrl = streamUrl!!
 
         val sortedHeaders = headers.entries.sortedBy { it.key }.joinToString("&") { "${it.key}=${it.value}" }
         val key = "${mode.name}|$streamUrl|${companionAudioUrl.orEmpty()}|$sortedHeaders"
@@ -218,13 +232,12 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
             .setReadTimeoutMs(15_000)
 
         val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory)
-        val primarySource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(streamUrl))
+        val primarySource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(safeStreamUrl))
         val finalSource = if (mode == OutputFormat.MP4 &&
-            !companionAudioUrl.isNullOrBlank() &&
-            companionAudioUrl.startsWith("https://") &&
-            companionAudioUrl != streamUrl
+            AudioWaveformExtractor.isSafeHttpsStreamUrl(companionAudioUrl) &&
+            companionAudioUrl != safeStreamUrl
         ) {
-            val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(companionAudioUrl))
+            val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(companionAudioUrl!!))
             MergingMediaSource(true, primarySource, audioSource)
         } else {
             primarySource
@@ -347,36 +360,88 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
         val clampedVol = volumePercent.coerceIn(0, MediaEditConfig.MAX_VOLUME_PERCENT)
         if (clampedVol == 0) {
             player.volume = 0f
-            setEnhancerGainMb(0, false)
+            setPreviewBoostDb(0.0, false)
         } else if (clampedVol <= 100) {
             player.volume = ((clampedVol / 100f) * envelope).coerceIn(0f, 1f)
-            setEnhancerGainMb(0, false)
+            setPreviewBoostDb(0.0, false)
         } else {
             player.volume = envelope.coerceIn(0f, 1f)
             val gainDb = MediaEditConfig.boostDbForPercent(clampedVol)
-            val millibels = (gainDb * 100.0).roundToInt().coerceIn(0, 1200)
-            setEnhancerGainMb(millibels, true)
+            setPreviewBoostDb(gainDb, true)
         }
     }
 
     @OptIn(UnstableApi::class)
-    private fun rebuildLoudnessEnhancer(sessionId: Int) {
-        releaseLoudnessEnhancer()
+    private fun rebuildAudioEffects(sessionId: Int) {
+        releaseAudioEffects()
         if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val dpCreated = runCatching {
+                val dpConfig = DynamicsProcessing.Config.Builder(
+                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                    2,
+                    false, 0,
+                    false, 0,
+                    false, 0,
+                    true
+                )
+                    .setPreferredFrameDuration(20f)
+                    .setInputGainAllChannelsTo(0f)
+                    .setLimiterAllChannelsTo(
+                        DynamicsProcessing.Limiter(
+                            true,
+                            true,
+                            0,
+                            10f,
+                            220f,
+                            10f,
+                            -1.5f,
+                            0f
+                        )
+                    )
+                    .build()
+                dynamicsProcessing = DynamicsProcessing(0, sessionId, dpConfig)
+                true
+            }.getOrDefault(false)
+            if (dpCreated && dynamicsProcessing != null) return
+            runCatching { dynamicsProcessing?.release() }
+            dynamicsProcessing = null
+        }
         runCatching {
             loudnessEnhancer = LoudnessEnhancer(sessionId)
         }
     }
 
-    private fun setEnhancerGainMb(gainMb: Int, enable: Boolean) {
+    private fun setPreviewBoostDb(boostDb: Double, enable: Boolean) {
+        val dp = dynamicsProcessing
+        if (dp != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                val clampedGainDb = if (enable) {
+                    boostDb.toFloat().coerceIn(0f, MediaEditConfig.MAX_BOOST_DB.toFloat())
+                } else {
+                    0f
+                }
+                dp.setInputGainAllChannelsTo(clampedGainDb)
+                dp.enabled = enable
+                return
+            }
+        }
         val enhancer = loudnessEnhancer ?: return
         runCatching {
-            enhancer.setTargetGain(if (enable) gainMb else 0)
+            val gentleMb = if (enable) (boostDb * 80.0).roundToInt().coerceIn(0, 720) else 0
+            enhancer.setTargetGain(gentleMb)
             enhancer.enabled = enable
         }
     }
 
-    private fun releaseLoudnessEnhancer() {
+    private fun releaseAudioEffects() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                dynamicsProcessing?.enabled = false
+                dynamicsProcessing?.release()
+            }
+        }
+        dynamicsProcessing = null
         runCatching {
             loudnessEnhancer?.enabled = false
             loudnessEnhancer?.release()
@@ -410,7 +475,7 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
 
     fun release() {
         abandonAudioFocus()
-        releaseLoudnessEnhancer()
+        releaseAudioEffects()
         player.removeListener(playerListener)
         player.release()
     }
@@ -495,6 +560,13 @@ fun EditMediaPlayerSurface(
     val colors = LocalGrabOxColors.current
     val effectiveTotalMs = totalDurationMs.takeIf { it > 0L } ?: controller.durationMs
     var showSpinner by remember { mutableStateOf(false) }
+    var isFullscreen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(mode, controller.errorMessage) {
+        if (mode != OutputFormat.MP4 || controller.errorMessage != null) {
+            isFullscreen = false
+        }
+    }
 
     // Debounce seek buffering so trimming or nudging never flashes a loading indicator
     LaunchedEffect(controller.isBuffering, controller.isInitialPreparing) {
@@ -538,8 +610,9 @@ fun EditMediaPlayerSurface(
                     }
                 },
                 update = { view ->
-                    if (view.player !== controller.player) {
-                        view.player = controller.player
+                    val targetPlayer = if (isFullscreen) null else controller.player
+                    if (view.player !== targetPlayer) {
+                        view.player = targetPlayer
                     }
                 },
                 onReset = { view ->
@@ -712,6 +785,35 @@ fun EditMediaPlayerSurface(
                 )
             }
 
+            if (mode == OutputFormat.MP4 && controller.errorMessage == null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(4.dp)
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable { isFullscreen = true },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.64f),
+                        modifier = Modifier
+                            .size(34.dp)
+                            .border(0.8.dp, Color.White.copy(alpha = 0.30f), CircleShape)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_fullscreen),
+                                contentDescription = "Perbesar preview video layar penuh",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             Surface(
                 shape = RoundedCornerShape(8.dp),
                 color = Color.Black.copy(alpha = 0.65f),
@@ -732,6 +834,286 @@ fun EditMediaPlayerSurface(
                     ),
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                 )
+            }
+        }
+    }
+
+    if (isFullscreen && mode == OutputFormat.MP4 && controller.errorMessage == null) {
+        FullscreenVideoPreviewDialog(
+            controller = controller,
+            title = title,
+            editConfig = editConfig,
+            effectiveTotalMs = effectiveTotalMs,
+            onDismiss = { isFullscreen = false }
+        )
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun FullscreenVideoPreviewDialog(
+    controller: GrabOxPreviewController,
+    title: String,
+    editConfig: MediaEditConfig,
+    effectiveTotalMs: Long,
+    onDismiss: () -> Unit
+) {
+    val colors = LocalGrabOxColors.current
+    var showOverlay by remember { mutableStateOf(true) }
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubFraction by remember { mutableFloatStateOf(0f) }
+
+    val norm = editConfig.normalized(effectiveTotalMs)
+    val activePosMs = if (isScrubbing && effectiveTotalMs > 0L) {
+        (scrubFraction * effectiveTotalMs.toFloat()).roundToInt().toLong().coerceIn(0L, effectiveTotalMs)
+    } else {
+        controller.currentPositionMs.coerceIn(0L, effectiveTotalMs.coerceAtLeast(controller.currentPositionMs))
+    }
+    val sliderFraction = if (effectiveTotalMs > 0L) {
+        if (isScrubbing) scrubFraction else (activePosMs.toFloat() / effectiveTotalMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        BackHandler {
+            onDismiss()
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF05070C))
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    (LayoutInflater.from(ctx).inflate(R.layout.grabox_player_view, null, false) as PlayerView).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        player = controller.player
+                        keepScreenOn = true
+                    }
+                },
+                update = { view ->
+                    if (view.player !== controller.player) {
+                        view.player = controller.player
+                    }
+                    view.keepScreenOn = controller.isPlaying
+                },
+                onReset = { view ->
+                    view.player = null
+                    view.keepScreenOn = false
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable { showOverlay = !showOverlay }
+            )
+
+            AnimatedVisibility(
+                visible = showOverlay,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color(0xAA05070C),
+                                    Color.Transparent,
+                                    Color.Transparent,
+                                    Color(0xCC05070C)
+                                )
+                            )
+                        )
+                        .systemBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = title.ifBlank { "Preview Video MP4" },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (norm.hasTrim(effectiveTotalMs)) {
+                                Text(
+                                    text = "Klip ${formatEditTimestamp(norm.trimStartMs)} – ${formatEditTimestamp(norm.trimEndMs)}",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                    color = Color(0xFF93C5FD)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.62f),
+                            modifier = Modifier
+                                .size(48.dp)
+                                .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                                .clip(CircleShape)
+                        ) {
+                            IconButton(
+                                onClick = onDismiss,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(CircleShape)
+                            ) {
+                                Icon(
+                                    painter = painterResource(id = R.drawable.ic_fullscreen_exit),
+                                    contentDescription = "Perkecil preview video",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.60f),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(64.dp)
+                            .border(1.2.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                            .clip(CircleShape)
+                    ) {
+                        IconButton(
+                            onClick = { controller.togglePlayPause(norm.trimStartMs, norm.trimEndMs) },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(CircleShape)
+                        ) {
+                            if (controller.isPlaying) {
+                                Icon(
+                                    painter = painterResource(id = R.drawable.ic_pause),
+                                    contentDescription = "Jeda Preview",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = "Putar Preview",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Slider(
+                            value = sliderFraction,
+                            onValueChange = { next ->
+                                isScrubbing = true
+                                scrubFraction = next.coerceIn(0f, 1f)
+                            },
+                            onValueChangeFinished = {
+                                if (effectiveTotalMs > 0L) {
+                                    val seekPos = (scrubFraction * effectiveTotalMs.toFloat()).roundToInt().toLong()
+                                    controller.seekTo(seekPos)
+                                }
+                                isScrubbing = false
+                            },
+                            enabled = effectiveTotalMs > 0L,
+                            colors = SliderDefaults.colors(
+                                thumbColor = colors.accentPrimary,
+                                activeTrackColor = colors.accentPrimary,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.28f)
+                            )
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                IconButton(
+                                    onClick = { controller.seekTo(norm.trimStartMs) },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(CircleShape)
+                                ) {
+                                    Icon(
+                                        painter = painterResource(id = R.drawable.ic_skip_previous),
+                                        contentDescription = "Ke awal klip",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { controller.togglePlayPause(norm.trimStartMs, norm.trimEndMs) },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(CircleShape)
+                                ) {
+                                    if (controller.isPlaying) {
+                                        Icon(
+                                            painter = painterResource(id = R.drawable.ic_pause),
+                                            contentDescription = "Jeda",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = "Putar",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(24.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = if (effectiveTotalMs > 0L) {
+                                    "${formatEditTimestamp(activePosMs)} / ${formatEditTimestamp(effectiveTotalMs)}"
+                                } else {
+                                    formatEditTimestamp(activePosMs)
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFeatureSettings = "tnum",
+                                    fontWeight = FontWeight.Medium,
+                                    color = Color.White
+                                )
+                            )
+                        }
+                    }
+                }
             }
         }
     }

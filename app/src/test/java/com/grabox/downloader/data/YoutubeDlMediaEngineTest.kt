@@ -363,8 +363,10 @@ class YoutubeDlMediaEngineTest {
         assertTrue(chain!!.startsWith("asetpts=PTS-STARTPTS,"))
         assertTrue(chain.contains("afade=t=in:st=0:d=2.000"))
         assertTrue(chain.contains("afade=t=out:st=17.000:d=3.000"))
-        assertTrue(chain.contains("volume=2.82"))
-        assertTrue(chain.contains("alimiter=limit=0.98:attack=5:release=50:level=0"))
+        assertTrue(chain.contains("aformat=sample_fmts=fltp"))
+        assertTrue(chain.contains("acompressor=threshold=-18dB:ratio=1.80"))
+        assertTrue(chain.contains("volume=2.18"))
+        assertTrue(chain.contains("alimiter=limit=0.87:attack=10:release=260:asc=1:asc_level=0.8:level=0"))
 
         val attenuate = YoutubeDlMediaEngine.buildAudioFilterChain(
             fadeInSeconds = 0,
@@ -410,10 +412,12 @@ class YoutubeDlMediaEngineTest {
         assertTrue(mp3Cmd.contains("20.000"))
         assertTrue(mp3Cmd.contains("libmp3lame"))
         assertTrue(mp3Cmd.contains("320k"))
+        assertTrue(mp3Cmd.contains("-q:a"))
+        assertTrue(mp3Cmd.contains("0"))
         assertTrue(mp3Cmd.contains("44100"))
         assertTrue(mp3Cmd.any { it.contains("afade=t=in:st=0:d=2.000") })
         assertTrue(mp3Cmd.any { it.contains("afade=t=out:st=17.000:d=3.000") })
-        assertTrue(mp3Cmd.any { it.contains("volume=2.00") && it.contains("alimiter=limit=0.98") })
+        assertTrue(mp3Cmd.any { it.contains("volume=1.68") && it.contains("alimiter=limit=0.87") && it.contains("aresample=resampler=soxr:osr=44100") })
 
         val mp4In = File("in.mp4")
         val mp4Trim = File("trim.mp4")
@@ -442,10 +446,10 @@ class YoutubeDlMediaEngineTest {
         assertTrue(fxCmd.contains("copy"))
         assertTrue(fxCmd.contains("aac"))
         assertTrue(fxCmd.contains("256k"))
-        assertTrue(fxCmd.any { it.contains("volume=3.98") && it.contains("alimiter") })
+        assertTrue(fxCmd.any { it.contains("volume=2.82") && it.contains("alimiter=limit=0.87") })
         assertEquals(0.0, com.grabox.downloader.domain.MediaEditConfig.boostDbForPercent(100), 0.0001)
-        assertEquals(12.0, com.grabox.downloader.domain.MediaEditConfig.boostDbForPercent(200), 0.0001)
-        assertEquals(3.981, com.grabox.downloader.domain.MediaEditConfig.linearGainForPercent(200), 0.01)
+        assertEquals(9.0, com.grabox.downloader.domain.MediaEditConfig.boostDbForPercent(200), 0.0001)
+        assertEquals(2.818, com.grabox.downloader.domain.MediaEditConfig.linearGainForPercent(200), 0.01)
     }
 
     @Test

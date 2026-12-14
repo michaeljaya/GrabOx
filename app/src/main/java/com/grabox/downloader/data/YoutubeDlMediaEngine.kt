@@ -1670,7 +1670,7 @@ class YoutubeDlMediaEngine(
         const val SESSION_PREVIEW_CACHE_MS = 5L * 60L * 1000L
         const val AUTO_UPDATE_INTERVAL_MS = 6L * 60L * 60L * 1000L
         const val BUNDLED_ENGINE_ARTIFACT_VERSION = "0.18.1"
-        const val PREVIOUS_BUNDLED_MEDIA3_VERSION = "1.4.1"
+        const val PREVIOUS_BUNDLED_MEDIA3_VERSION = "1.8.1"
         const val MAVEN_FFMPEG_METADATA_URL =
             "https://repo1.maven.org/maven2/io/github/junkfood02/youtubedl-android/ffmpeg/maven-metadata.xml"
         const val MAVEN_LIBRARY_METADATA_URL =

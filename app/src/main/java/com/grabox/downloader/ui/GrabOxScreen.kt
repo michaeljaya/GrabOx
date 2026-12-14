@@ -106,6 +106,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -122,16 +123,17 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -282,16 +284,29 @@ fun GrabOxScreen(
                 ) {
                 val isWideLayout = maxWidth >= 720.dp
                 val scrollState = rememberScrollState()
-                val scrollTopMarginPx = with(LocalDensity.current) { 8.dp.roundToPx() }
-                var previewCardTopPx by remember { mutableIntStateOf(0) }
-                var downloadsCardTopPx by remember { mutableIntStateOf(0) }
+                val density = LocalDensity.current
+                val cardTopGapPx = with(density) { 4.dp.roundToPx() }
+                val editTopGapPx = with(density) { 10.dp.roundToPx() }
+                var scrollContentRoot by remember { mutableStateOf<LayoutCoordinates?>(null) }
+                var previewCardCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+                var editControlsCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+                var downloadsCardCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
                 var previewScrollToken by remember { mutableIntStateOf(0) }
                 var lastHandledPreviewScrollToken by remember { mutableIntStateOf(0) }
-                var previewScrollTriggerId by remember { mutableIntStateOf(0) }
-                var previewPlayerScrollToken by remember { mutableIntStateOf(0) }
+                var previewScrollReqId by remember { mutableIntStateOf(0) }
+                var previewScrollTarget by remember { mutableStateOf(PreviewScrollTarget.CARD_TOP) }
                 var downloadScrollToken by remember { mutableIntStateOf(0) }
                 var lastHandledDownloadScrollToken by remember { mutableIntStateOf(0) }
                 var downloadScrollTriggerId by remember { mutableIntStateOf(0) }
+
+                val requestPreviewCardScroll: () -> Unit = {
+                    previewScrollTarget = PreviewScrollTarget.CARD_TOP
+                    previewScrollReqId++
+                }
+                val requestEditControlsScroll: () -> Unit = {
+                    previewScrollTarget = PreviewScrollTarget.EDIT_CONTROLS
+                    previewScrollReqId++
+                }
 
                 // Key preview identity only by card kind/source so waveformState or duration updates never cancel active scroll
                 val previewPanelIdentity = when (val ps = state.previewState) {
@@ -312,7 +327,8 @@ fun GrabOxScreen(
                     }
                     if (movedFromLoading || explicitPreviewRequest) {
                         lastHandledPreviewScrollToken = previewScrollToken
-                        previewScrollTriggerId++
+                        previewScrollTarget = PreviewScrollTarget.CARD_TOP
+                        previewScrollReqId++
                     }
 
                     if (!isWideLayout &&
@@ -324,40 +340,151 @@ fun GrabOxScreen(
                     }
                 }
 
-                LaunchedEffect(previewScrollTriggerId) {
-                    if (previewScrollTriggerId <= 0) return@LaunchedEffect
+                LaunchedEffect(previewScrollReqId) {
+                    if (previewScrollReqId <= 0) return@LaunchedEffect
+                    val activeTarget = previewScrollTarget
                     scrollState.animateScrollToLiveTarget(
-                        durationMillis = 440,
+                        durationMillis = 420,
                         easing = FastOutSlowInEasing
                     ) {
-                        (previewCardTopPx - scrollTopMarginPx).coerceAtLeast(0)
-                    }
-                }
-
-                LaunchedEffect(previewPlayerScrollToken) {
-                    if (previewPlayerScrollToken <= 0) return@LaunchedEffect
-                    scrollState.animateScrollToLiveTarget(
-                        durationMillis = 410,
-                        easing = FastOutSlowInEasing
-                    ) {
-                        (previewCardTopPx - scrollTopMarginPx).coerceAtLeast(0)
+                        when (activeTarget) {
+                            PreviewScrollTarget.CARD_TOP -> computeScrollTargetY(
+                                root = scrollContentRoot,
+                                target = previewCardCoords,
+                                topMarginPx = cardTopGapPx
+                            )
+                            PreviewScrollTarget.EDIT_CONTROLS -> computeScrollTargetY(
+                                root = scrollContentRoot,
+                                target = editControlsCoords ?: previewCardCoords,
+                                topMarginPx = if (editControlsCoords?.isAttached == true) editTopGapPx else cardTopGapPx
+                            )
+                        }
                     }
                 }
 
                 LaunchedEffect(downloadScrollTriggerId) {
                     if (downloadScrollTriggerId <= 0 || isWideLayout) return@LaunchedEffect
                     scrollState.animateScrollToLiveTarget(
-                        durationMillis = 440,
+                        durationMillis = 420,
                         easing = FastOutSlowInEasing
                     ) {
-                        (downloadsCardTopPx - scrollTopMarginPx).coerceAtLeast(0)
+                        computeScrollTargetY(
+                            root = scrollContentRoot,
+                            target = downloadsCardCoords,
+                            topMarginPx = cardTopGapPx
+                        )
                     }
                 }
 
-                Column(
+                val latestState by rememberUpdatedState(state)
+                val latestUrlField by rememberUpdatedState(urlField)
+                val latestCustomFileName by rememberUpdatedState(customFileName)
+                val latestCustomCreator by rememberUpdatedState(customCreator)
+                val latestIsWideLayout by rememberUpdatedState(isWideLayout)
+                val latestOnAnalyzeUrl by rememberUpdatedState(onAnalyzeUrl)
+                val latestOnStartDownload by rememberUpdatedState(onStartDownload)
+                val latestOnOpenMedia by rememberUpdatedState(onOpenMedia)
+
+                // Preserve active card, player, and fullscreen state across portrait <-> landscape layout switches
+                val urlInputSlot = remember {
+                    movableContentOf {
+                        UrlInputCard(
+                            urlField = latestUrlField,
+                            isFetching = latestState.previewState is PreviewPanelState.Loading,
+                            onUrlFieldChange = onUrlFieldChange,
+                            onResetUrlCursorToStart = onResetUrlCursorToStart,
+                            onClearUrl = onClearUrl,
+                            onAnalyzeUrl = {
+                                previewScrollToken++
+                                latestOnAnalyzeUrl()
+                            }
+                        )
+                    }
+                }
+                val previewCardSlot = remember {
+                    movableContentOf {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { coords ->
+                                    previewCardCoords = coords
+                                }
+                        ) {
+                            PreviewStateContainer(
+                                previewState = latestState.previewState,
+                                customFileName = latestCustomFileName,
+                                customCreator = latestCustomCreator,
+                                onCancelMetadata = onCancelMetadata,
+                                onRetryMetadata = {
+                                    previewScrollToken++
+                                    latestOnAnalyzeUrl()
+                                },
+                                onClearUrl = onClearUrl,
+                                onSelectPreviewTab = onSelectPreviewTab,
+                                onSelectEditTargetFormat = onSelectEditTargetFormat,
+                                onDiscoveredPreviewDuration = onDiscoveredPreviewDuration,
+                                onUpdateTrimRange = onUpdateTrimRange,
+                                onUpdateFadeIn = onUpdateFadeIn,
+                                onUpdateFadeOut = onUpdateFadeOut,
+                                onUpdateVolumePercent = onUpdateVolumePercent,
+                                onResetEditConfig = onResetEditConfig,
+                                onCompleteEdit = onCompleteEdit,
+                                onRequestScrollToPreviewPlayer = requestPreviewCardScroll,
+                                onRequestScrollToReadyDownload = requestPreviewCardScroll,
+                                onRequestScrollToPreviewSectionStay = requestPreviewCardScroll,
+                                onRequestScrollToEditControls = requestEditControlsScroll,
+                                onEditControlsPositioned = { coords -> editControlsCoords = coords },
+                                onSelectCustomThumbnail = onSelectCustomThumbnail,
+                                onSelectBitrate = onSelectBitrate,
+                                onSelectVideoQuality = onSelectVideoQuality,
+                                onSelectCarouselClip = onSelectCarouselClip,
+                                onCustomFileNameChange = onCustomFileNameChange,
+                                onClearCustomFileName = onClearCustomFileName,
+                                onResetCustomFileName = onResetCustomFileName,
+                                onCustomCreatorChange = onCustomCreatorChange,
+                                onClearCustomCreator = onClearCustomCreator,
+                                onResetCustomCreator = onResetCustomCreator,
+                                onStartDownload = {
+                                    if (!latestIsWideLayout) {
+                                        downloadScrollToken++
+                                    }
+                                    latestOnStartDownload()
+                                }
+                            )
+                        }
+                    }
+                }
+                val downloadsCardSlot = remember {
+                    movableContentOf {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { coords ->
+                                    downloadsCardCoords = coords
+                                }
+                        ) {
+                            SimplifiedQueueHistoryCard(
+                                jobs = latestState.jobs,
+                                onCancelJob = onCancelJob,
+                                onRetryJob = onRetryJob,
+                                onRemoveJob = onRemoveJob,
+                                onClearHistory = onClearHistory,
+                                onOpenMedia = latestOnOpenMedia,
+                                onInspectJob = { selectedJobDetail = it }
+                            )
+                        }
+                    }
+                }
+
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .verticalScroll(scrollState)
+                ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { coords -> scrollContentRoot = coords }
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
@@ -371,150 +498,24 @@ fun GrabOxScreen(
                                 modifier = Modifier.weight(1.08f),
                                 verticalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
-                                UrlInputCard(
-                                    urlField = urlField,
-                                    isFetching = state.previewState is PreviewPanelState.Loading,
-                                    onUrlFieldChange = onUrlFieldChange,
-                                    onResetUrlCursorToStart = onResetUrlCursorToStart,
-                                    onClearUrl = onClearUrl,
-                                    onAnalyzeUrl = {
-                                        previewScrollToken++
-                                        onAnalyzeUrl()
-                                    }
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .onGloballyPositioned { coords ->
-                                            previewCardTopPx = coords.positionInParent().y.toInt()
-                                        }
-                                ) {
-                                    PreviewStateContainer(
-                                        previewState = state.previewState,
-                                        customFileName = customFileName,
-                                        customCreator = customCreator,
-                                        onCancelMetadata = onCancelMetadata,
-                                        onRetryMetadata = {
-                                            previewScrollToken++
-                                            onAnalyzeUrl()
-                                        },
-                                        onClearUrl = onClearUrl,
-                                        onSelectPreviewTab = onSelectPreviewTab,
-                                        onSelectEditTargetFormat = onSelectEditTargetFormat,
-                                        onDiscoveredPreviewDuration = onDiscoveredPreviewDuration,
-                                        onUpdateTrimRange = onUpdateTrimRange,
-                                        onUpdateFadeIn = onUpdateFadeIn,
-                                        onUpdateFadeOut = onUpdateFadeOut,
-                                        onUpdateVolumePercent = onUpdateVolumePercent,
-                                        onResetEditConfig = onResetEditConfig,
-                                        onCompleteEdit = onCompleteEdit,
-                                        onRequestScrollToPreviewPlayer = { previewPlayerScrollToken++ },
-                                        onRequestScrollToReadyDownload = { previewScrollToken++ },
-                                        onSelectCustomThumbnail = onSelectCustomThumbnail,
-                                        onSelectBitrate = onSelectBitrate,
-                                        onSelectVideoQuality = onSelectVideoQuality,
-                                        onSelectCarouselClip = onSelectCarouselClip,
-                                        onCustomFileNameChange = onCustomFileNameChange,
-                                        onClearCustomFileName = onClearCustomFileName,
-                                        onResetCustomFileName = onResetCustomFileName,
-                                        onCustomCreatorChange = onCustomCreatorChange,
-                                        onClearCustomCreator = onClearCustomCreator,
-                                        onResetCustomCreator = onResetCustomCreator,
-                                        onStartDownload = onStartDownload
-                                    )
-                                }
+                                urlInputSlot()
+                                previewCardSlot()
                             }
                             Column(
                                 modifier = Modifier.weight(0.92f),
                                 verticalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
-                                SimplifiedQueueHistoryCard(
-                                    jobs = state.jobs,
-                                    onCancelJob = onCancelJob,
-                                    onRetryJob = onRetryJob,
-                                    onRemoveJob = onRemoveJob,
-                                    onClearHistory = onClearHistory,
-                                    onOpenMedia = onOpenMedia,
-                                    onInspectJob = { selectedJobDetail = it }
-                                )
+                                downloadsCardSlot()
                             }
                         }
                     } else {
-                        UrlInputCard(
-                            urlField = urlField,
-                            isFetching = state.previewState is PreviewPanelState.Loading,
-                            onUrlFieldChange = onUrlFieldChange,
-                            onResetUrlCursorToStart = onResetUrlCursorToStart,
-                            onClearUrl = onClearUrl,
-                            onAnalyzeUrl = {
-                                previewScrollToken++
-                                onAnalyzeUrl()
-                            }
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .onGloballyPositioned { coords ->
-                                    previewCardTopPx = coords.positionInParent().y.toInt()
-                                }
-                        ) {
-                            PreviewStateContainer(
-                                previewState = state.previewState,
-                                customFileName = customFileName,
-                                customCreator = customCreator,
-                                onCancelMetadata = onCancelMetadata,
-                                onRetryMetadata = {
-                                    previewScrollToken++
-                                    onAnalyzeUrl()
-                                },
-                                onClearUrl = onClearUrl,
-                                onSelectPreviewTab = onSelectPreviewTab,
-                                onSelectEditTargetFormat = onSelectEditTargetFormat,
-                                onDiscoveredPreviewDuration = onDiscoveredPreviewDuration,
-                                onUpdateTrimRange = onUpdateTrimRange,
-                                onUpdateFadeIn = onUpdateFadeIn,
-                                onUpdateFadeOut = onUpdateFadeOut,
-                                onUpdateVolumePercent = onUpdateVolumePercent,
-                                onResetEditConfig = onResetEditConfig,
-                                onCompleteEdit = onCompleteEdit,
-                                onRequestScrollToPreviewPlayer = { previewPlayerScrollToken++ },
-                                onRequestScrollToReadyDownload = { previewScrollToken++ },
-                                onSelectCustomThumbnail = onSelectCustomThumbnail,
-                                onSelectBitrate = onSelectBitrate,
-                                onSelectVideoQuality = onSelectVideoQuality,
-                                onSelectCarouselClip = onSelectCarouselClip,
-                                onCustomFileNameChange = onCustomFileNameChange,
-                                onClearCustomFileName = onClearCustomFileName,
-                                onResetCustomFileName = onResetCustomFileName,
-                                onCustomCreatorChange = onCustomCreatorChange,
-                                onClearCustomCreator = onClearCustomCreator,
-                                onResetCustomCreator = onResetCustomCreator,
-                                onStartDownload = {
-                                    downloadScrollToken++
-                                    onStartDownload()
-                                }
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .onGloballyPositioned { coords ->
-                                    downloadsCardTopPx = coords.positionInParent().y.toInt()
-                                }
-                        ) {
-                            SimplifiedQueueHistoryCard(
-                                jobs = state.jobs,
-                                onCancelJob = onCancelJob,
-                                onRetryJob = onRetryJob,
-                                onRemoveJob = onRemoveJob,
-                                onClearHistory = onClearHistory,
-                                onOpenMedia = onOpenMedia,
-                                onInspectJob = { selectedJobDetail = it }
-                            )
-                        }
+                        urlInputSlot()
+                        previewCardSlot()
+                        downloadsCardSlot()
                     }
 
                     Spacer(modifier = Modifier.height(if (imeBottomPx > 0) 200.dp else 16.dp))
+                }
                 }
                 }
 
@@ -791,32 +792,16 @@ fun GrabOxScreen(
                                                 )
                                             }
                                         }
-                                        Text(
-                                            text = "v${component.version}",
-                                            style = MaterialTheme.typography.bodySmall.copy(
-                                                fontFeatureSettings = "tnum",
-                                                fontWeight = FontWeight.Medium
-                                            ),
-                                            color = if (wasUpdated) colors.accentPrimary else colors.textPrimary
-                                        )
-                                    }
-                                }
-                                if (engineStatus.hasNewerUpstreamMedia3 || engineStatus.hasNewerUpstreamBundle) {
-                                    val upstreamSummary = buildList {
-                                        if (engineStatus.hasNewerUpstreamMedia3 && !engineStatus.upstreamMedia3Version.isNullOrBlank()) {
-                                            add("Media3 ${engineStatus.upstreamMedia3Version}")
+                                        if (component.isOtaUpdatable) {
+                                            Text(
+                                                text = "v${component.version}",
+                                                style = MaterialTheme.typography.bodySmall.copy(
+                                                    fontFeatureSettings = "tnum",
+                                                    fontWeight = FontWeight.Medium
+                                                ),
+                                                color = if (wasUpdated) colors.accentPrimary else colors.textPrimary
+                                            )
                                         }
-                                        if (engineStatus.hasNewerUpstreamBundle && !engineStatus.upstreamEngineBundleVersion.isNullOrBlank()) {
-                                            add("Bundle ${engineStatus.upstreamEngineBundleVersion}")
-                                        }
-                                    }.joinToString(", ")
-                                    if (upstreamSummary.isNotBlank()) {
-                                        Text(
-                                            text = String.format(strings.packageNativeUpstreamHint, upstreamSummary),
-                                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                                            color = colors.accentPrimary,
-                                            fontWeight = FontWeight.Medium
-                                        )
                                     }
                                 }
                                 Text(
@@ -1330,6 +1315,9 @@ private fun PreviewStateContainer(
     onCompleteEdit: () -> Unit,
     onRequestScrollToPreviewPlayer: () -> Unit,
     onRequestScrollToReadyDownload: () -> Unit,
+    onRequestScrollToPreviewSectionStay: () -> Unit,
+    onRequestScrollToEditControls: () -> Unit,
+    onEditControlsPositioned: (LayoutCoordinates) -> Unit,
     onSelectCustomThumbnail: (String?) -> Unit,
     onSelectBitrate: (AudioBitrate) -> Unit,
     onSelectVideoQuality: (VideoQualityOption) -> Unit,
@@ -1386,6 +1374,9 @@ private fun PreviewStateContainer(
                 onCompleteEdit = onCompleteEdit,
                 onRequestScrollToPreviewPlayer = onRequestScrollToPreviewPlayer,
                 onRequestScrollToReadyDownload = onRequestScrollToReadyDownload,
+                onRequestScrollToPreviewSectionStay = onRequestScrollToPreviewSectionStay,
+                onRequestScrollToEditControls = onRequestScrollToEditControls,
+                onEditControlsPositioned = onEditControlsPositioned,
                 onSelectCustomThumbnail = onSelectCustomThumbnail,
                 onSelectBitrate = onSelectBitrate,
                 onSelectVideoQuality = onSelectVideoQuality,
@@ -1642,6 +1633,9 @@ private fun ReadyPreviewCard(
     onCompleteEdit: () -> Unit,
     onRequestScrollToPreviewPlayer: () -> Unit,
     onRequestScrollToReadyDownload: () -> Unit,
+    onRequestScrollToPreviewSectionStay: () -> Unit,
+    onRequestScrollToEditControls: () -> Unit,
+    onEditControlsPositioned: (LayoutCoordinates) -> Unit,
     onSelectCustomThumbnail: (String?) -> Unit,
     onSelectBitrate: (AudioBitrate) -> Unit,
     onSelectVideoQuality: (VideoQualityOption) -> Unit,
@@ -1925,6 +1919,7 @@ private fun ReadyPreviewCard(
                         previewController.pause()
                     }
                     onSelectPreviewTab(tab)
+                    onRequestScrollToPreviewSectionStay()
                 }
             )
 
@@ -1961,7 +1956,10 @@ private fun ReadyPreviewCard(
                             if (appliedEditForFormat != null) {
                                 ActiveEditAppliedChip(
                                     summary = appliedEditForFormat.buildSummaryLabel(resolvedDurationMs, strings),
-                                    onEditAgain = { onSelectPreviewTab(PreviewSectionTab.EDIT) }
+                                    onEditAgain = {
+                                        onSelectPreviewTab(PreviewSectionTab.EDIT)
+                                        onRequestScrollToPreviewSectionStay()
+                                    }
                                 )
                             }
                             val selectedBitrateIdx = AudioBitrate.entries.indexOf(state.selectedAudioBitrate)
@@ -2022,7 +2020,10 @@ private fun ReadyPreviewCard(
                             if (appliedEditForFormat != null) {
                                 ActiveEditAppliedChip(
                                     summary = appliedEditForFormat.buildSummaryLabel(resolvedDurationMs, strings),
-                                    onEditAgain = { onSelectPreviewTab(PreviewSectionTab.EDIT) }
+                                    onEditAgain = {
+                                        onSelectPreviewTab(PreviewSectionTab.EDIT)
+                                        onRequestScrollToPreviewSectionStay()
+                                    }
                                 )
                             }
                             if (availableQualities.isEmpty()) {
@@ -2101,41 +2102,50 @@ private fun ReadyPreviewCard(
                     }
 
                     PreviewSectionTab.EDIT -> {
-                        EditSectionPanel(
-                            selectedTarget = activeEditTarget,
-                            editConfig = state.editConfig,
-                            totalDurationMs = resolvedDurationMs,
-                            currentPositionProvider = { previewController.currentPositionMs },
-                            isPlaying = previewController.isPlaying,
-                            waveformState = state.waveformState,
-                            activeThumbnailModel = activeThumbnailModel,
-                            hasCustomThumbnail = hasCustomThumbnail,
-                            onSelectTargetFormat = onSelectEditTargetFormat,
-                            onTogglePlayPause = {
-                                val willStartPlaying = !previewController.isPlaying
-                                val norm = state.editConfig.normalized(resolvedDurationMs)
-                                previewController.togglePlayPause(norm.trimStartMs, norm.trimEndMs)
-                                if (willStartPlaying) {
-                                    onRequestScrollToPreviewPlayer()
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { coords -> onEditControlsPositioned(coords) }
+                        ) {
+                            EditSectionPanel(
+                                selectedTarget = activeEditTarget,
+                                editConfig = state.editConfig,
+                                totalDurationMs = resolvedDurationMs,
+                                currentPositionProvider = { previewController.currentPositionMs },
+                                isPlaying = previewController.isPlaying,
+                                waveformState = state.waveformState,
+                                activeThumbnailModel = activeThumbnailModel,
+                                hasCustomThumbnail = hasCustomThumbnail,
+                                onSelectTargetFormat = { format ->
+                                    onSelectEditTargetFormat(format)
+                                    onRequestScrollToEditControls()
+                                },
+                                onTogglePlayPause = {
+                                    val willStartPlaying = !previewController.isPlaying
+                                    val norm = state.editConfig.normalized(resolvedDurationMs)
+                                    previewController.togglePlayPause(norm.trimStartMs, norm.trimEndMs)
+                                    if (willStartPlaying) {
+                                        onRequestScrollToPreviewPlayer()
+                                    }
+                                },
+                                onSeekTo = { targetMs -> previewController.seekTo(targetMs) },
+                                onUpdateTrimRange = onUpdateTrimRange,
+                                onUpdateFadeIn = onUpdateFadeIn,
+                                onUpdateFadeOut = onUpdateFadeOut,
+                                onUpdateVolumePercent = onUpdateVolumePercent,
+                                onPickCustomThumbnail = openGalleryCoverPicker,
+                                onResetCustomThumbnail = { onSelectCustomThumbnail(null) },
+                                onResetEdit = {
+                                    previewController.seekTo(0L)
+                                    onResetEditConfig()
+                                },
+                                onCompleteEdit = {
+                                    previewController.pause()
+                                    onCompleteEdit()
+                                    onRequestScrollToReadyDownload()
                                 }
-                            },
-                            onSeekTo = { targetMs -> previewController.seekTo(targetMs) },
-                            onUpdateTrimRange = onUpdateTrimRange,
-                            onUpdateFadeIn = onUpdateFadeIn,
-                            onUpdateFadeOut = onUpdateFadeOut,
-                            onUpdateVolumePercent = onUpdateVolumePercent,
-                            onPickCustomThumbnail = openGalleryCoverPicker,
-                            onResetCustomThumbnail = { onSelectCustomThumbnail(null) },
-                            onResetEdit = {
-                                previewController.seekTo(0L)
-                                onResetEditConfig()
-                            },
-                            onCompleteEdit = {
-                                previewController.pause()
-                                onCompleteEdit()
-                                onRequestScrollToReadyDownload()
-                            }
-                        )
+                            )
+                        }
                     }
                 }
             }
@@ -3500,10 +3510,27 @@ private fun DetailInfoRow(label: String, value: String) {
     }
 }
 
+private enum class PreviewScrollTarget {
+    CARD_TOP,
+    EDIT_CONTROLS
+}
+
+private fun computeScrollTargetY(
+    root: LayoutCoordinates?,
+    target: LayoutCoordinates?,
+    topMarginPx: Int
+): Int? {
+    if (root == null || !root.isAttached || target == null || !target.isAttached) {
+        return null
+    }
+    val relativeTop = root.localPositionOf(target, Offset.Zero).y.roundToInt()
+    return (relativeTop - topMarginPx).coerceAtLeast(0)
+}
+
 private suspend fun ScrollState.animateScrollToLiveTarget(
     durationMillis: Int,
     easing: Easing = FastOutSlowInEasing,
-    targetProvider: () -> Int
+    targetProvider: () -> Int?
 ) {
     withFrameNanos { }
     withFrameNanos { }
@@ -3524,7 +3551,7 @@ private suspend fun ScrollState.animateScrollToLiveTarget(
             val nowNanos = withFrameNanos { it }
             val fraction = ((nowNanos - startNanos).toFloat() / durationNanos.toFloat()).coerceIn(0f, 1f)
             val eased = easing.transform(fraction)
-            val liveTarget = targetProvider().coerceIn(0, maxValue).toFloat()
+            val liveTarget = targetProvider()?.coerceIn(0, maxValue)?.toFloat() ?: value.toFloat()
             val desiredPx = (startY + (liveTarget - startY) * eased).roundToInt()
             val delta = (desiredPx - value).toFloat()
             if (delta != 0f) {
@@ -3534,12 +3561,22 @@ private suspend fun ScrollState.animateScrollToLiveTarget(
         }
     }
 
-    // Settle any residual shift after AnimatedContent SizeTransform or IME hide finishes
-    repeat(3) {
+    // Wait briefly until layout/AnimatedVisibility height settles, then ease any residual delta
+    var lastStableTarget = Int.MIN_VALUE
+    var stableCount = 0
+    for (frame in 0 until 8) {
         withFrameNanos { }
+        val currentTarget = targetProvider()?.coerceIn(0, maxValue) ?: value
+        if (abs(currentTarget - lastStableTarget) <= 1) {
+            stableCount++
+        } else {
+            lastStableTarget = currentTarget
+            stableCount = 0
+        }
+        if (stableCount >= 2 && frame >= 2) break
     }
-    val finalTarget = targetProvider().coerceIn(0, maxValue)
-    if (abs(finalTarget - value) >= 4) {
+    val finalTarget = targetProvider()?.coerceIn(0, maxValue)
+    if (finalTarget != null && abs(finalTarget - value) >= 4) {
         animateScrollTo(
             value = finalTarget,
             animationSpec = tween(durationMillis = 160, easing = easing)

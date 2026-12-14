@@ -1,6 +1,10 @@
 package com.grabox.downloader.ui
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.media.AudioAttributes as AndroidAudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -54,6 +58,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +66,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
@@ -575,7 +581,7 @@ fun EditMediaPlayerSurface(
     val strings = LocalAppStrings.current
     val effectiveTotalMs = totalDurationMs.takeIf { it > 0L } ?: controller.durationMs
     var showSpinner by remember { mutableStateOf(false) }
-    var isFullscreen by remember { mutableStateOf(false) }
+    var isFullscreen by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(mode, controller.hasError) {
         if (mode != OutputFormat.MP4 || controller.hasError) {
@@ -875,11 +881,28 @@ private fun FullscreenVideoPreviewDialog(
 ) {
     val colors = LocalGrabOxColors.current
     val strings = LocalAppStrings.current
-    var showOverlay by remember { mutableStateOf(true) }
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    var showOverlay by rememberSaveable { mutableStateOf(true) }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
 
     val norm = editConfig.normalized(effectiveTotalMs)
+    val activeClipEndMs = norm.trimEndMs.takeIf { it > norm.trimStartMs } ?: effectiveTotalMs
+    val seekStepBack: () -> Unit = {
+        val targetBack = (controller.currentPositionMs - 5_000L).coerceAtLeast(norm.trimStartMs)
+        controller.seekTo(targetBack)
+    }
+    val seekStepForward: () -> Unit = {
+        val targetForward = if (activeClipEndMs > 0L) {
+            val safeCap = (activeClipEndMs - 400L).coerceAtLeast(norm.trimStartMs)
+            (controller.currentPositionMs + 5_000L).coerceAtMost(safeCap)
+        } else {
+            controller.currentPositionMs + 5_000L
+        }
+        controller.seekTo(targetForward)
+    }
     val activePosMs = if (isScrubbing && effectiveTotalMs > 0L) {
         (scrubFraction * effectiveTotalMs.toFloat()).roundToInt().toLong().coerceIn(0L, effectiveTotalMs)
     } else {
@@ -889,6 +912,12 @@ private fun FullscreenVideoPreviewDialog(
         if (isScrubbing) scrubFraction else (activePosMs.toFloat() / effectiveTotalMs.toFloat()).coerceIn(0f, 1f)
     } else {
         0f
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            context.findActivity()?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
     }
 
     Dialog(
@@ -987,58 +1016,143 @@ private fun FullscreenVideoPreviewDialog(
                             }
                         }
 
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = Color.Black.copy(alpha = 0.62f),
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                                    .clip(CircleShape)
+                            ) {
+                                IconButton(
+                                    onClick = {
+                                        context.findActivity()?.requestedOrientation = if (isLandscape) {
+                                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                                        } else {
+                                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(CircleShape)
+                                ) {
+                                    Icon(
+                                        painter = painterResource(id = R.drawable.ic_screen_rotation),
+                                        contentDescription = strings.rotateScreenDesc,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                shape = CircleShape,
+                                color = Color.Black.copy(alpha = 0.62f),
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                                    .clip(CircleShape)
+                            ) {
+                                IconButton(
+                                    onClick = onDismiss,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(CircleShape)
+                                ) {
+                                    Icon(
+                                        painter = painterResource(id = R.drawable.ic_fullscreen_exit),
+                                        contentDescription = strings.collapseFullscreenDesc,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.align(Alignment.Center),
+                        horizontalArrangement = Arrangement.spacedBy(18.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Surface(
                             shape = CircleShape,
-                            color = Color.Black.copy(alpha = 0.62f),
+                            color = Color.Black.copy(alpha = 0.56f),
                             modifier = Modifier
                                 .size(48.dp)
                                 .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
                                 .clip(CircleShape)
                         ) {
                             IconButton(
-                                onClick = onDismiss,
+                                onClick = seekStepBack,
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .clip(CircleShape)
                             ) {
                                 Icon(
-                                    painter = painterResource(id = R.drawable.ic_fullscreen_exit),
-                                    contentDescription = strings.collapseFullscreenDesc,
+                                    painter = painterResource(id = R.drawable.ic_skip_previous),
+                                    contentDescription = strings.skipBackwardDesc,
                                     tint = Color.White,
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
                         }
-                    }
 
-                    Surface(
-                        shape = CircleShape,
-                        color = Color.Black.copy(alpha = 0.60f),
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .size(64.dp)
-                            .border(1.2.dp, Color.White.copy(alpha = 0.35f), CircleShape)
-                            .clip(CircleShape)
-                    ) {
-                        IconButton(
-                            onClick = { controller.togglePlayPause(norm.trimStartMs, norm.trimEndMs) },
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.60f),
                             modifier = Modifier
-                                .fillMaxSize()
+                                .size(64.dp)
+                                .border(1.2.dp, Color.White.copy(alpha = 0.35f), CircleShape)
                                 .clip(CircleShape)
                         ) {
-                            if (controller.isPlaying) {
+                            IconButton(
+                                onClick = { controller.togglePlayPause(norm.trimStartMs, norm.trimEndMs) },
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(CircleShape)
+                            ) {
+                                if (controller.isPlaying) {
+                                    Icon(
+                                        painter = painterResource(id = R.drawable.ic_pause),
+                                        contentDescription = strings.pausePreviewDesc,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = strings.playPreviewDesc,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(34.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.56f),
+                            modifier = Modifier
+                                .size(48.dp)
+                                .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                                .clip(CircleShape)
+                        ) {
+                            IconButton(
+                                onClick = seekStepForward,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(CircleShape)
+                            ) {
                                 Icon(
-                                    painter = painterResource(id = R.drawable.ic_pause),
-                                    contentDescription = strings.pausePreviewDesc,
+                                    painter = painterResource(id = R.drawable.ic_skip_next),
+                                    contentDescription = strings.skipForwardDesc,
                                     tint = Color.White,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = strings.playPreviewDesc,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(34.dp)
+                                    modifier = Modifier.size(22.dp)
                                 )
                             }
                         }
@@ -1080,14 +1194,14 @@ private fun FullscreenVideoPreviewDialog(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 IconButton(
-                                    onClick = { controller.seekTo(norm.trimStartMs) },
+                                    onClick = seekStepBack,
                                     modifier = Modifier
                                         .size(48.dp)
                                         .clip(CircleShape)
                                 ) {
                                     Icon(
                                         painter = painterResource(id = R.drawable.ic_skip_previous),
-                                        contentDescription = strings.skipToClipStartDesc,
+                                        contentDescription = strings.skipBackwardDesc,
                                         tint = Color.White,
                                         modifier = Modifier.size(22.dp)
                                     )
@@ -1114,6 +1228,19 @@ private fun FullscreenVideoPreviewDialog(
                                         )
                                     }
                                 }
+                                IconButton(
+                                    onClick = seekStepForward,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(CircleShape)
+                                ) {
+                                    Icon(
+                                        painter = painterResource(id = R.drawable.ic_skip_next),
+                                        contentDescription = strings.skipForwardDesc,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
                             }
                             Text(
                                 text = if (effectiveTotalMs > 0L) {
@@ -1133,4 +1260,10 @@ private fun FullscreenVideoPreviewDialog(
             }
         }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

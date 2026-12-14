@@ -218,55 +218,22 @@ fun EditSectionPanel(
                                         style = MaterialTheme.typography.labelLarge,
                                         color = colors.textPrimary
                                     )
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(38.dp)
-                                                .clip(CircleShape)
-                                                .clickable { onSeekTo(norm.trimStartMs) },
-                                            contentAlignment = Alignment.Center
+                                    if (totalDurationMs > 0L) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = colors.accentTint
                                         ) {
-                                            Icon(
-                                                painter = painterResource(id = R.drawable.ic_skip_previous),
-                                                contentDescription = strings.skipToClipStartDesc,
-                                                tint = colors.accentPrimary,
-                                                modifier = Modifier.size(22.dp)
+                                            Text(
+                                                text = "${strings.durationLabel} · ${formatEditTimestamp(clipDurationMs)}",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFeatureSettings = "tnum",
+                                                    fontWeight = FontWeight.Bold
+                                                ),
+                                                color = colors.onAccentTint,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                             )
-                                        }
-                                        Box(
-                                            modifier = Modifier
-                                                .size(38.dp)
-                                                .clip(CircleShape)
-                                                .clickable(onClick = onTogglePlayPause),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            AnimatedContent(
-                                                targetState = isPlaying,
-                                                transitionSpec = {
-                                                    (fadeIn(tween(150)) + scaleIn(initialScale = 0.8f, animationSpec = tween(150))) togetherWith
-                                                        (fadeOut(tween(120)) + scaleOut(targetScale = 0.8f, animationSpec = tween(120)))
-                                                },
-                                                label = "playPauseIconAnim"
-                                            ) { playing ->
-                                                if (playing) {
-                                                    Icon(
-                                                        painter = painterResource(id = R.drawable.ic_pause),
-                                                        contentDescription = strings.pauseLabel,
-                                                        tint = colors.accentPrimary,
-                                                        modifier = Modifier.size(22.dp)
-                                                    )
-                                                } else {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.PlayArrow,
-                                                        contentDescription = strings.playClipDesc,
-                                                        tint = colors.accentPrimary,
-                                                        modifier = Modifier.size(26.dp)
-                                                    )
-                                                }
-                                            }
                                         }
                                     }
                                 }
@@ -317,35 +284,81 @@ fun EditSectionPanel(
                                             }
                                         )
 
-                                        Surface(
-                                            shape = RoundedCornerShape(12.dp),
-                                            color = colors.accentTint,
-                                            border = BorderStroke(0.8.dp, colors.accentPrimary.copy(alpha = 0.30f))
+                                        val activeClipEndMs = norm.trimEndMs.takeIf { it > norm.trimStartMs } ?: totalDurationMs
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Column(
-                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                            Box(
                                                 modifier = Modifier
-                                                    .widthIn(min = 74.dp)
-                                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                                    .size(38.dp)
+                                                    .clip(CircleShape)
+                                                    .clickable {
+                                                        val targetBack = (currentPositionProvider() - 5_000L)
+                                                            .coerceAtLeast(norm.trimStartMs)
+                                                        onSeekTo(targetBack)
+                                                    },
+                                                contentAlignment = Alignment.Center
                                             ) {
-                                                Text(
-                                                    text = strings.durationLabel,
-                                                    style = MaterialTheme.typography.labelSmall.copy(
-                                                        fontSize = 10.sp,
-                                                        fontWeight = FontWeight.Medium
-                                                    ),
-                                                    color = colors.onAccentTint
+                                                Icon(
+                                                    painter = painterResource(id = R.drawable.ic_skip_previous),
+                                                    contentDescription = strings.skipBackwardDesc,
+                                                    tint = colors.accentPrimary,
+                                                    modifier = Modifier.size(21.dp)
                                                 )
-                                                Text(
-                                                    text = formatEditTimestamp(clipDurationMs),
-                                                    style = MaterialTheme.typography.labelSmall.copy(
-                                                        fontFeatureSettings = "tnum",
-                                                        fontWeight = FontWeight.Bold
-                                                    ),
-                                                    color = colors.onAccentTint,
-                                                    textAlign = TextAlign.Center,
-                                                    maxLines = 1,
-                                                    softWrap = false
+                                            }
+                                            Surface(
+                                                shape = CircleShape,
+                                                color = colors.accentPrimary,
+                                                modifier = Modifier
+                                                    .size(42.dp)
+                                                    .clip(CircleShape)
+                                                    .clickable(onClick = onTogglePlayPause)
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    AnimatedContent(
+                                                        targetState = isPlaying,
+                                                        transitionSpec = {
+                                                            (fadeIn(tween(150)) + scaleIn(initialScale = 0.8f, animationSpec = tween(150))) togetherWith
+                                                                (fadeOut(tween(120)) + scaleOut(targetScale = 0.8f, animationSpec = tween(120)))
+                                                        },
+                                                        label = "playPauseIconAnim"
+                                                    ) { playing ->
+                                                        if (playing) {
+                                                            Icon(
+                                                                painter = painterResource(id = R.drawable.ic_pause),
+                                                                contentDescription = strings.pauseLabel,
+                                                                tint = colors.onAccent,
+                                                                modifier = Modifier.size(20.dp)
+                                                            )
+                                                        } else {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.PlayArrow,
+                                                                contentDescription = strings.playClipDesc,
+                                                                tint = colors.onAccent,
+                                                                modifier = Modifier.size(24.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(38.dp)
+                                                    .clip(CircleShape)
+                                                    .clickable {
+                                                        val safeCapEnd = (activeClipEndMs - 400L).coerceAtLeast(norm.trimStartMs)
+                                                        val targetForward = (currentPositionProvider() + 5_000L)
+                                                            .coerceAtMost(safeCapEnd)
+                                                        onSeekTo(targetForward)
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    painter = painterResource(id = R.drawable.ic_skip_next),
+                                                    contentDescription = strings.skipForwardDesc,
+                                                    tint = colors.accentPrimary,
+                                                    modifier = Modifier.size(21.dp)
                                                 )
                                             }
                                         }
@@ -567,27 +580,26 @@ fun EditSectionPanel(
 
                             Surface(
                                 shape = CircleShape,
-                                color = colors.accentTint,
-                                border = BorderStroke(0.8.dp, colors.accentPrimary.copy(alpha = 0.45f)),
+                                color = colors.accentPrimary,
                                 modifier = Modifier
                                     .clip(CircleShape)
                                     .clickable(onClick = onPickCustomThumbnail)
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Icon(
                                         painter = painterResource(id = R.drawable.ic_gallery),
                                         contentDescription = null,
-                                        tint = colors.onAccentTint,
+                                        tint = colors.onAccent,
                                         modifier = Modifier.size(15.dp)
                                     )
                                     Text(
                                         text = if (hasCustomThumbnail) strings.replaceLabel else strings.pickGalleryLabel,
                                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = colors.onAccentTint
+                                        color = colors.onAccent
                                     )
                                 }
                             }
@@ -1379,7 +1391,7 @@ private fun TrimBoundaryStepperColumn(
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp),
-        modifier = Modifier.widthIn(min = 82.dp)
+        modifier = Modifier.widthIn(min = 74.dp)
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(

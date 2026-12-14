@@ -20,9 +20,9 @@
 </p>
 
 <p>
-  <a href="https://kotlinlang.org/"><img src="https://img.shields.io/badge/Kotlin-2.0.0-7F52FF?style=flat&logo=kotlin&logoColor=white" alt="Kotlin 2.0.0" /></a>
+  <a href="https://kotlinlang.org/"><img src="https://img.shields.io/badge/Kotlin-2.2.10-7F52FF?style=flat&logo=kotlin&logoColor=white" alt="Kotlin 2.2.10" /></a>
   <a href="https://github.com/michaeljaya/GrabOx/releases"><img src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026--34)-1D78F2?style=flat&logo=android&logoColor=white" alt="Android 8.0+ (API 26-34)" /></a>
-  <a href="https://developer.android.com/media/media3"><img src="https://img.shields.io/badge/Media3-1.8.1-0F6AE0?style=flat" alt="Media3 1.8.1" /></a>
+  <a href="https://developer.android.com/media/media3"><img src="https://img.shields.io/badge/Media3-1.11.1-0F6AE0?style=flat" alt="Media3 1.11.1" /></a>
   <a href="https://ffmpeg.org/"><img src="https://img.shields.io/badge/FFmpeg-local-16A34A?style=flat&logo=ffmpeg&logoColor=white" alt="FFmpeg local" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-CA8A04?style=flat" alt="License GPL-3.0" /></a>
 </p>
@@ -39,9 +39,9 @@ Download the signed APK matching your device architecture from the [GitHub Relea
 
 | APK Variant | Target Devices |
 | :--- | :--- |
-| `GrabOx-v2.1.6-arm64.apk` | Most modern 64-bit Android phones and tablets (`arm64-v8a`) |
-| `GrabOx-v2.1.6-armeabi-v7a.apk` | Older 32-bit ARM Android devices (`armeabi-v7a`) |
-| `GrabOx-v2.1.6-x86.apk` | x86 Android emulators and x86 devices (`x86`) |
+| `GrabOx-v2.1.7-arm64.apk` | Most modern 64-bit Android phones and tablets (`arm64-v8a`) |
+| `GrabOx-v2.1.7-armeabi-v7a.apk` | Older 32-bit ARM Android devices (`armeabi-v7a`) |
+| `GrabOx-v2.1.7-x86.apk` | x86 Android emulators and x86 devices (`x86`) |
 
 GrabOx also checks GitHub Releases for newer verified APKs, syncs `yt-dlp` over the `STABLE` OTA channel, and displays version updates per module inside **About GrabOx → Supporting Components**.
 
@@ -77,8 +77,8 @@ GrabOx also checks GitHub Releases for newer verified APKs, syncs `yt-dlp` over 
 
 | Tool | Capabilities |
 | :--- | :--- |
-| **Live Preview Player** | Plays HTTPS media streams directly inside the preview card (`Media3 ExoPlayer + HLS`), with an expandable fullscreen controller for `Edit MP4`. |
-| **Waveform & Timeline Trim** | Real audio peak waveform extracted in parallel (`PagedHttpMediaDataSource`) for `Edit MP3` and visual clip timeline for `Edit MP4`, complete with draggable start/end handles, bottom playhead pin, `-` / `+` steppers, **To Start**, and **Play Clip** buttons. |
+| **Live Preview Player** | Plays HTTPS media streams directly inside the preview card (`Media3 ExoPlayer + HLS`), with an expandable fullscreen controller for `Edit MP4` supporting `-5s`/`+5s` seek and seamless in-fullscreen screen rotation. |
+| **Waveform & Timeline Trim** | Real audio peak waveform extracted in parallel (`PagedHttpMediaDataSource`) for `Edit MP3` and visual clip timeline for `Edit MP4`, complete with draggable start/end handles, bottom playhead pin, `-` / `+` steppers, top-right duration badge, and centered `-5s` / **Play** / `+5s` transport controls. |
 | **Fade In & Fade Out** | Smooth entrance (`Fade In`) and exit (`Fade Out`) ramps adjustable from `0s` to `10s`. |
 | **Audio Volume Boost** | Adjustable `0%–200%` (default `100%`, up to `+9.0 dB`) processed through a 32-bit float limiter pipeline to raise loudness without harsh clipping. |
 | **Gallery Cover** | Pick any local image via Android's `Photo Picker` to embed as custom album/cover artwork in MP3 or MP4 outputs, or revert to the original thumbnail anytime. |
@@ -146,7 +146,7 @@ GrabOx interface workflow across **Light Theme** and **Dark Theme** (ordered fro
 
 ## Local Build
 
-Built with Android Gradle Plugin `8.5.2`, Kotlin `2.0.0`, Jetpack Compose BOM `2024.06.00`, Media3 `1.8.1`, `youtubedl-android` `0.18.1`, `compileSdk 36`, `minSdk 26`, and `targetSdk 34` (JDK `17` / `21`). Configure Android SDK (`ANDROID_HOME` or `local.properties`), then run unit tests, lint, and debug build:
+Built with Android Gradle Plugin `8.13.2`, Kotlin `2.2.10`, Jetpack Compose BOM `2026.06.00`, Media3 `1.11.1`, `youtubedl-android` `0.18.1`, `compileSdk 36`, `minSdk 26`, and `targetSdk 34` (JDK `17` / `21`). Configure Android SDK (`ANDROID_HOME` or `local.properties`), then run unit tests, lint, and debug build:
 
 ```powershell
 .\gradlew.bat testDebugUnitTest lintDebug assembleDebug

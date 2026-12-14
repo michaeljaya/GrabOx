@@ -162,6 +162,15 @@ class AppReleaseCheckerTest {
         assertFalse(upToDateEng.contains("5 komponen"))
         assertEquals("Komponen Pendukung", IndonesianStrings.packageComponentsTitle)
         assertEquals("Supporting Components", EnglishStrings.packageComponentsTitle)
+        assertEquals(listOf("yt-dlp"), components.filter { it.isOtaUpdatable }.map { it.id })
+        assertEquals("5 komponen aktif", String.format(IndonesianStrings.packageComponentsSubtitle, components.size))
+        assertEquals("5 active components", String.format(EnglishStrings.packageComponentsSubtitle, components.size))
+        assertEquals("Mundur 5 detik", IndonesianStrings.skipBackwardDesc)
+        assertEquals("Maju 5 detik", IndonesianStrings.skipForwardDesc)
+        assertEquals("Putar orientasi layar", IndonesianStrings.rotateScreenDesc)
+        assertEquals("Back 5 seconds", EnglishStrings.skipBackwardDesc)
+        assertEquals("Forward 5 seconds", EnglishStrings.skipForwardDesc)
+        assertEquals("Rotate screen orientation", EnglishStrings.rotateScreenDesc)
     }
 
     @Test

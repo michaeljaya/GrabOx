@@ -135,6 +135,7 @@ class GrabOxViewModel(
     private val waveformCache = ConcurrentHashMap<String, WaveformState>()
     private var metadataJob: Job? = null
     private var waveformJob: Job? = null
+    private var refreshPreviewJob: Job? = null
     private var releaseCheckJob: Job? = null
     @Volatile
     private var lastReleaseCheckMs: Long = 0L
@@ -212,6 +213,7 @@ class GrabOxViewModel(
     fun onClearUrl() {
         metadataJob?.cancel()
         waveformJob?.cancel()
+        refreshPreviewJob?.cancel()
         mediaEngine.cancelMetadataFetch()
         urlInputField = TextFieldValue("")
         _uiState.update {
@@ -274,6 +276,7 @@ class GrabOxViewModel(
     fun analyzeUrl(rawInput: String) {
         metadataJob?.cancel()
         waveformJob?.cancel()
+        refreshPreviewJob?.cancel()
         mediaEngine.cancelMetadataFetch()
         val lang = _uiState.value.language
         val str = grabOxStringsFor(lang)
@@ -386,6 +389,7 @@ class GrabOxViewModel(
     fun cancelMetadataFetch() {
         metadataJob?.cancel()
         waveformJob?.cancel()
+        refreshPreviewJob?.cancel()
         mediaEngine.cancelMetadataFetch()
         _uiState.update { it.copy(previewState = PreviewPanelState.Empty) }
     }
@@ -433,11 +437,31 @@ class GrabOxViewModel(
         val audioUrl = activeClip?.audioPreviewUrl ?: ready.preview.audioPreviewUrl
         val companionAudioUrl = activeClip?.companionAudioUrl ?: ready.preview.companionAudioUrl
         val videoUrl = activeClip?.videoPreviewUrl ?: ready.preview.videoPreviewUrl
+        val fallbackCandidates = (
+            (activeClip?.audioPreviewCandidates ?: emptyList()) +
+                ready.preview.audioPreviewCandidates +
+                (activeClip?.videoPreviewCandidates ?: emptyList()) +
+                ready.preview.videoPreviewCandidates
+            )
+            .filter { it.url.isNotBlank() && !it.isHls }
+        val orderedAttempts = buildList {
+            listOfNotNull(companionAudioUrl, audioUrl, videoUrl)
+                .filter { it.isNotBlank() }
+                .forEach { u ->
+                    add(u to (activeClip?.previewHeaders?.takeIf { it.isNotEmpty() } ?: ready.preview.previewHeaders))
+                }
+            fallbackCandidates.forEach { cand ->
+                val hdrs = cand.headers.ifEmpty {
+                    activeClip?.previewHeaders?.takeIf { it.isNotEmpty() } ?: ready.preview.previewHeaders
+                }
+                add(cand.url to hdrs)
+            }
+        }.distinctBy { it.first }.take(4)
+
         val dedicatedAudioUrl = listOfNotNull(companionAudioUrl, audioUrl)
             .firstOrNull { it.isNotBlank() && it != videoUrl }
-        val targetStreamUrl = dedicatedAudioUrl ?: audioUrl ?: videoUrl
+        val targetStreamUrl = orderedAttempts.firstOrNull()?.first
         val preferSeekSampling = dedicatedAudioUrl == null
-        val headers = activeClip?.previewHeaders?.takeIf { it.isNotEmpty() } ?: ready.preview.previewHeaders
         val durationMs = ready.activeDurationMs()
         val expectedUrl = ready.preview.canonicalUrl
         val expectedClipIdx = ready.preview.selectedClipIndex
@@ -468,13 +492,17 @@ class GrabOxViewModel(
         }
 
         waveformJob = viewModelScope.launch {
-            val extracted = AudioWaveformExtractor.extractWaveform(
-                streamUrl = targetStreamUrl,
-                headers = headers,
-                expectedDurationMs = durationMs,
-                preferSeekSampling = preferSeekSampling,
-                cacheDir = getApplication<Application>().cacheDir
-            )
+            var extracted: WaveformState = WaveformState.Unavailable
+            for ((attemptUrl, attemptHeaders) in orderedAttempts) {
+                extracted = AudioWaveformExtractor.extractWaveform(
+                    streamUrl = attemptUrl,
+                    headers = attemptHeaders,
+                    expectedDurationMs = durationMs,
+                    preferSeekSampling = preferSeekSampling,
+                    cacheDir = getApplication<Application>().cacheDir
+                )
+                if (extracted is WaveformState.Ready) break
+            }
             if (extracted is WaveformState.Ready) {
                 if (waveformCache.size >= 16) {
                     waveformCache.keys.firstOrNull()?.let { waveformCache.remove(it) }
@@ -487,6 +515,59 @@ class GrabOxViewModel(
                     st.copy(previewState = r.copy(waveformState = extracted))
                 } else st
             }
+        }
+    }
+
+    fun refreshPreviewStreamsForReady(onFinished: (Boolean) -> Unit = {}) {
+        val ready = _uiState.value.previewState as? PreviewPanelState.Ready ?: run {
+            onFinished(false)
+            return
+        }
+        if (refreshPreviewJob?.isActive == true) return
+        val expectedUrl = ready.preview.canonicalUrl
+        val platform = ready.preview.platform
+
+        refreshPreviewJob = viewModelScope.launch {
+            val refreshed = mediaEngine.fetchPreview(
+                canonicalUrl = expectedUrl,
+                platform = platform,
+                bypassCache = true
+            ).getOrNull()
+            if (refreshed == null) {
+                onFinished(false)
+                return@launch
+            }
+            _uiState.update { state ->
+                val cur = state.previewState as? PreviewPanelState.Ready ?: return@update state
+                if (cur.preview.canonicalUrl != expectedUrl) return@update state
+                val mergedClips = cur.preview.carouselClips.mapIndexed { idx, oldClip ->
+                    val freshClip = refreshed.carouselClips.getOrNull(idx) ?: return@mapIndexed oldClip
+                    oldClip.copy(
+                        audioPreviewUrl = freshClip.audioPreviewUrl ?: oldClip.audioPreviewUrl,
+                        videoPreviewUrl = freshClip.videoPreviewUrl ?: oldClip.videoPreviewUrl,
+                        companionAudioUrl = freshClip.companionAudioUrl,
+                        previewHeaders = freshClip.previewHeaders.ifEmpty { oldClip.previewHeaders },
+                        audioPreviewCandidates = freshClip.audioPreviewCandidates.ifEmpty { oldClip.audioPreviewCandidates },
+                        videoPreviewCandidates = freshClip.videoPreviewCandidates.ifEmpty { oldClip.videoPreviewCandidates }
+                    )
+                }
+                val updatedPreview = cur.preview.copy(
+                    cachedInfoJsonPath = refreshed.cachedInfoJsonPath ?: cur.preview.cachedInfoJsonPath,
+                    audioPreviewUrl = refreshed.audioPreviewUrl ?: cur.preview.audioPreviewUrl,
+                    videoPreviewUrl = refreshed.videoPreviewUrl ?: cur.preview.videoPreviewUrl,
+                    companionAudioUrl = refreshed.companionAudioUrl,
+                    previewHeaders = refreshed.previewHeaders.ifEmpty { cur.preview.previewHeaders },
+                    audioPreviewCandidates = refreshed.audioPreviewCandidates.ifEmpty { cur.preview.audioPreviewCandidates },
+                    videoPreviewCandidates = refreshed.videoPreviewCandidates.ifEmpty { cur.preview.videoPreviewCandidates },
+                    carouselClips = mergedClips
+                )
+                state.copy(previewState = cur.copy(preview = updatedPreview))
+            }
+            val latestWaveform = (_uiState.value.previewState as? PreviewPanelState.Ready)?.waveformState
+            if (latestWaveform !is WaveformState.Ready) {
+                ensureWaveformExtractedForReady()
+            }
+            onFinished(true)
         }
     }
 
@@ -1100,6 +1181,7 @@ class GrabOxViewModel(
     override fun onCleared() {
         metadataJob?.cancel()
         waveformJob?.cancel()
+        refreshPreviewJob?.cancel()
         mediaEngine.cancelMetadataFetch()
         activeCoroutines.keys.toList().forEach { id ->
             mediaEngine.cancelJob(id)

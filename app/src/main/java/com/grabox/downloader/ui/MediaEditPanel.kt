@@ -1129,7 +1129,7 @@ private fun InteractiveMediaTrimmerBar(
                             }
                             1 -> {
                                 val minEnd = (latestStartMs + MediaEditConfig.MIN_TRIM_MS).coerceAtMost(total)
-                                val nextEnd = targetMs.coerceIn(minEnd, total)
+                                val nextEnd = targetMs.coerceIn(minEnd, maxOf(minEnd, total))
                                 if (nextEnd != latestEndMs) {
                                     latestOnUpdateTrim(latestStartMs, nextEnd)
                                     latestOnSeek((nextEnd - 1200L).coerceAtLeast(latestStartMs))
@@ -1293,10 +1293,11 @@ private fun InteractiveMediaTrimmerBar(
                         style = Stroke(width = 1.3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                     )
 
+                    val clampedLeft = startX.coerceIn(horizontalPadPx, horizontalPadPx + trackW)
                     clipRect(
-                        left = startX.coerceIn(horizontalPadPx, horizontalPadPx + trackW),
+                        left = clampedLeft,
                         top = stripTop,
-                        right = endX.coerceIn(startX, horizontalPadPx + trackW),
+                        right = endX.coerceIn(clampedLeft, maxOf(clampedLeft, horizontalPadPx + trackW)),
                         bottom = stripBottom
                     ) {
                         drawRect(

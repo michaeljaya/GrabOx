@@ -5,7 +5,11 @@ import java.io.File
 interface MediaEngine {
     fun setLanguage(language: AppLanguage) {}
     suspend fun ensureInitialized(): Result<Unit>
-    suspend fun fetchPreview(canonicalUrl: String, platform: PlatformSource): Result<MediaPreview>
+    suspend fun fetchPreview(
+        canonicalUrl: String,
+        platform: PlatformSource,
+        bypassCache: Boolean = false
+    ): Result<MediaPreview>
     suspend fun executeDownload(
         job: DownloadJob,
         workDir: File,

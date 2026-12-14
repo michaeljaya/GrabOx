@@ -175,6 +175,7 @@ import com.grabox.downloader.domain.MediaPreview
 import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.PlatformSource
 import com.grabox.downloader.domain.PreviewSectionTab
+import com.grabox.downloader.domain.PreviewStreamCandidate
 import com.grabox.downloader.domain.VideoQualityOption
 import com.grabox.downloader.ui.theme.LocalGrabOxColors
 import kotlinx.coroutines.delay
@@ -229,7 +230,8 @@ fun GrabOxScreen(
     onSelectLanguage: (AppLanguage) -> Unit,
     onUpdateEngine: () -> Unit,
     onRefreshUpdateStatus: () -> Unit,
-    onDismissBanner: () -> Unit
+    onDismissBanner: () -> Unit,
+    onRefreshPreviewStream: ((Boolean) -> Unit) -> Unit = { onFinished -> onFinished(false) }
 ) {
     val colors = LocalGrabOxColors.current
     val strings = LocalAppStrings.current
@@ -429,6 +431,7 @@ fun GrabOxScreen(
                                 onUpdateVolumePercent = onUpdateVolumePercent,
                                 onResetEditConfig = onResetEditConfig,
                                 onCompleteEdit = onCompleteEdit,
+                                onRefreshPreviewStream = onRefreshPreviewStream,
                                 onRequestScrollToPreviewPlayer = requestPreviewCardScroll,
                                 onRequestScrollToReadyDownload = requestPreviewCardScroll,
                                 onRequestScrollToPreviewSectionStay = requestPreviewCardScroll,
@@ -1313,6 +1316,7 @@ private fun PreviewStateContainer(
     onUpdateVolumePercent: (Int) -> Unit,
     onResetEditConfig: () -> Unit,
     onCompleteEdit: () -> Unit,
+    onRefreshPreviewStream: ((Boolean) -> Unit) -> Unit,
     onRequestScrollToPreviewPlayer: () -> Unit,
     onRequestScrollToReadyDownload: () -> Unit,
     onRequestScrollToPreviewSectionStay: () -> Unit,
@@ -1372,6 +1376,7 @@ private fun PreviewStateContainer(
                 onUpdateVolumePercent = onUpdateVolumePercent,
                 onResetEditConfig = onResetEditConfig,
                 onCompleteEdit = onCompleteEdit,
+                onRefreshPreviewStream = onRefreshPreviewStream,
                 onRequestScrollToPreviewPlayer = onRequestScrollToPreviewPlayer,
                 onRequestScrollToReadyDownload = onRequestScrollToReadyDownload,
                 onRequestScrollToPreviewSectionStay = onRequestScrollToPreviewSectionStay,
@@ -1485,6 +1490,8 @@ private fun LoadingPreviewCard(
                 progress = { animatedProgress },
                 color = colors.accentPrimary,
                 trackColor = colors.surfaceMuted,
+                gapSize = 0.dp,
+                drawStopIndicator = {},
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(5.dp)
@@ -1631,6 +1638,7 @@ private fun ReadyPreviewCard(
     onUpdateVolumePercent: (Int) -> Unit,
     onResetEditConfig: () -> Unit,
     onCompleteEdit: () -> Unit,
+    onRefreshPreviewStream: ((Boolean) -> Unit) -> Unit,
     onRequestScrollToPreviewPlayer: () -> Unit,
     onRequestScrollToReadyDownload: () -> Unit,
     onRequestScrollToPreviewSectionStay: () -> Unit,
@@ -1685,22 +1693,75 @@ private fun ReadyPreviewCard(
     val activeStreamHeaders = activeClip?.previewHeaders?.takeIf { it.isNotEmpty() } ?: preview.previewHeaders
     val activeEditTarget = state.editTargetSelection
     val isEditingMediaPreview = state.selectedTab == PreviewSectionTab.EDIT && activeEditTarget != null
-    val targetStreamUrl = when (activeEditTarget) {
-        OutputFormat.MP3 -> activeAudioStreamUrl ?: activeVideoStreamUrl
-        OutputFormat.MP4 -> activeVideoStreamUrl ?: activeAudioStreamUrl
-        null -> null
+    val activeAudioCandidates = remember(activeClip, preview) {
+        val raw = activeClip?.audioPreviewCandidates?.takeIf { it.isNotEmpty() }
+            ?: preview.audioPreviewCandidates.takeIf { it.isNotEmpty() }
+        raw ?: listOfNotNull(activeAudioStreamUrl, activeVideoStreamUrl)
+            .filter { it.isNotBlank() }
+            .distinct()
+            .map { u ->
+                PreviewStreamCandidate(
+                    url = u,
+                    headers = activeStreamHeaders,
+                    isHls = u.contains(".m3u8", ignoreCase = true) || u.contains("/hls_playlist/", ignoreCase = true)
+                )
+            }
     }
+    val activeVideoCandidates = remember(activeClip, preview) {
+        val raw = activeClip?.videoPreviewCandidates?.takeIf { it.isNotEmpty() }
+            ?: preview.videoPreviewCandidates.takeIf { it.isNotEmpty() }
+        raw ?: buildList {
+            if (!activeVideoStreamUrl.isNullOrBlank()) {
+                add(
+                    PreviewStreamCandidate(
+                        url = activeVideoStreamUrl,
+                        companionAudioUrl = activeCompanionAudioUrl,
+                        headers = activeStreamHeaders,
+                        isHls = activeVideoStreamUrl.contains(".m3u8", ignoreCase = true) ||
+                            activeVideoStreamUrl.contains("/hls_playlist/", ignoreCase = true)
+                    )
+                )
+            }
+            if (!activeAudioStreamUrl.isNullOrBlank() && activeAudioStreamUrl != activeVideoStreamUrl) {
+                add(
+                    PreviewStreamCandidate(
+                        url = activeAudioStreamUrl,
+                        headers = activeStreamHeaders,
+                        isHls = activeAudioStreamUrl.contains(".m3u8", ignoreCase = true) ||
+                            activeAudioStreamUrl.contains("/hls_playlist/", ignoreCase = true)
+                    )
+                )
+            }
+        }
+    }
+    val targetCandidates = when (activeEditTarget) {
+        OutputFormat.MP3 -> activeAudioCandidates.ifEmpty { activeVideoCandidates }
+        OutputFormat.MP4 -> activeVideoCandidates.ifEmpty { activeAudioCandidates }
+        null -> emptyList()
+    }
+    val previewSessionKey = "${preview.canonicalUrl}|${preview.selectedClipIndex}"
     val totalDurationMs = state.activeDurationMs()
+    val controllerRef = remember { arrayOfNulls<GrabOxPreviewController>(1) }
+    val triggerRefreshStream: () -> Unit = {
+        onRefreshPreviewStream { refreshedOk ->
+            val ctrl = controllerRef[0] ?: return@onRefreshPreviewStream
+            if (!refreshedOk) {
+                ctrl.markStreamUnavailableAfterRefresh()
+            } else {
+                ctrl.reloadIfStillWaitingAfterRefresh()
+            }
+        }
+    }
     val previewController = rememberGrabOxPreviewController(
+        sessionKey = previewSessionKey,
         mode = activeEditTarget,
-        streamUrl = targetStreamUrl,
-        companionAudioUrl = if (activeEditTarget == OutputFormat.MP4) activeCompanionAudioUrl else null,
-        headers = activeStreamHeaders,
+        candidates = targetCandidates,
         editConfig = state.editConfig,
         totalDurationMs = totalDurationMs,
         isActive = isEditingMediaPreview,
-        onDurationDiscovered = onDiscoveredPreviewDuration
-    )
+        onDurationDiscovered = onDiscoveredPreviewDuration,
+        onAutoRefreshStreams = triggerRefreshStream
+    ).also { controllerRef[0] = it }
     val resolvedDurationMs = totalDurationMs.takeIf { it > 0L } ?: previewController.durationMs
     val appliedEditForFormat = state.editConfig.takeIf {
         it.isApplied && it.targetFormat == state.selectedFormat && it.hasAnyEdits(resolvedDurationMs)
@@ -1741,14 +1802,21 @@ private fun ReadyPreviewCard(
                             editConfig = state.editConfig,
                             totalDurationMs = resolvedDurationMs,
                             onRetryStream = {
-                                previewController.reload(
-                                    mode = editMode,
-                                    streamUrl = targetStreamUrl,
-                                    companionAudioUrl = if (editMode == OutputFormat.MP4) activeCompanionAudioUrl else null,
-                                    headers = activeStreamHeaders,
-                                    initialPositionMs = state.editConfig.trimStartMs,
-                                    onDurationDiscovered = onDiscoveredPreviewDuration
-                                )
+                                previewController.beginManualRefresh()
+                                onRefreshPreviewStream { refreshedOk ->
+                                    if (!refreshedOk) {
+                                        previewController.resetRetryAndReload(
+                                            sessionKey = previewSessionKey,
+                                            mode = editMode,
+                                            candidates = targetCandidates,
+                                            initialPositionMs = state.editConfig.trimStartMs,
+                                            onDurationDiscovered = onDiscoveredPreviewDuration,
+                                            onAutoRefreshStreams = triggerRefreshStream
+                                        )
+                                    } else {
+                                        previewController.reloadIfStillWaitingAfterRefresh()
+                                    }
+                                }
                             }
                         )
                     } else if (thumbModel != null) {
@@ -3142,6 +3210,8 @@ private fun CompactJobRow(
                             progress = { (job.progressPercent / 100f).coerceIn(0f, 1f) },
                             color = colors.accentPrimary,
                             trackColor = colors.surfaceMuted,
+                            gapSize = 0.dp,
+                            drawStopIndicator = {},
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(4.dp)
@@ -3151,6 +3221,7 @@ private fun CompactJobRow(
                         LinearProgressIndicator(
                             color = colors.accentPrimary,
                             trackColor = colors.surfaceMuted,
+                            gapSize = 0.dp,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(4.dp)

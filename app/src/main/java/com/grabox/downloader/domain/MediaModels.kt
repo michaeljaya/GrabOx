@@ -55,10 +55,10 @@ data class MediaEditConfig(
         val rawEnd = when {
             safeTotal <= 0L -> trimEndMs.coerceAtLeast(boundedStart)
             trimEndMs <= 0L -> safeTotal
-            else -> trimEndMs.coerceIn(
-                boundedStart + MIN_TRIM_MS.coerceAtMost(safeTotal),
-                safeTotal
-            )
+            else -> {
+                val minEnd = (boundedStart + MIN_TRIM_MS.coerceAtMost(safeTotal)).coerceAtMost(safeTotal)
+                trimEndMs.coerceIn(minEnd, safeTotal)
+            }
         }
         val clipSec = (rawEnd - boundedStart).coerceAtLeast(0L) / 1000L
         val maxEachFade = if (clipSec > 0L) {
@@ -186,6 +186,13 @@ data class VideoQualityOption(
     val fps: Int? = null
 )
 
+data class PreviewStreamCandidate(
+    val url: String,
+    val companionAudioUrl: String? = null,
+    val headers: Map<String, String> = emptyMap(),
+    val isHls: Boolean = false
+)
+
 data class CarouselClip(
     val index: Int,
     val clipUrl: String,
@@ -196,7 +203,9 @@ data class CarouselClip(
     val audioPreviewUrl: String? = null,
     val videoPreviewUrl: String? = null,
     val companionAudioUrl: String? = null,
-    val previewHeaders: Map<String, String> = emptyMap()
+    val previewHeaders: Map<String, String> = emptyMap(),
+    val audioPreviewCandidates: List<PreviewStreamCandidate> = emptyList(),
+    val videoPreviewCandidates: List<PreviewStreamCandidate> = emptyList()
 )
 
 data class MediaPreview(
@@ -213,7 +222,9 @@ data class MediaPreview(
     val audioPreviewUrl: String? = null,
     val videoPreviewUrl: String? = null,
     val companionAudioUrl: String? = null,
-    val previewHeaders: Map<String, String> = emptyMap()
+    val previewHeaders: Map<String, String> = emptyMap(),
+    val audioPreviewCandidates: List<PreviewStreamCandidate> = emptyList(),
+    val videoPreviewCandidates: List<PreviewStreamCandidate> = emptyList()
 ) {
     val isCarousel: Boolean get() = carouselClips.size > 1
 }

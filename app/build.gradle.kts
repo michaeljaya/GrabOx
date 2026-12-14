@@ -21,18 +21,24 @@ android {
         applicationId = "com.grabox.downloader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "2.1.7"
+        versionCode = 16
+        versionName = "2.1.8"
         resourceConfigurations += listOf("in", "id", "en")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val targetAbis = (project.findProperty("grabox.abis") as String?)
+        ?.split(',')
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?: listOf("arm64-v8a")
+
     splits {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "armeabi-v7a", "x86")
+            include(*targetAbis.toTypedArray())
             isUniversalApk = false
         }
     }

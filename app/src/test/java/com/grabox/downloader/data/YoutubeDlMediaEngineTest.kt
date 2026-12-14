@@ -510,4 +510,20 @@ class YoutubeDlMediaEngineTest {
         assertEquals("HD", qualities[0].label)
         assertEquals("SD", qualities[1].label)
     }
+
+    @Test
+    fun `normalizes short sub-second edit ranges without coerceIn crash`() {
+        val shortClip = MediaEditConfig(
+            targetFormat = OutputFormat.MP4,
+            trimStartMs = 450L,
+            trimEndMs = 480L,
+            fadeInSeconds = 4,
+            fadeOutSeconds = 4,
+            volumePercent = 250
+        ).normalized(totalDurationMs = 500L)
+
+        assertEquals(0L, shortClip.trimStartMs)
+        assertEquals(500L, shortClip.trimEndMs)
+        assertEquals(MediaEditConfig.MAX_VOLUME_PERCENT, shortClip.volumePercent)
+    }
 }

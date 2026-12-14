@@ -35,13 +35,11 @@
 
 ## Install
 
-Download the signed APK matching your device architecture from the [GitHub Releases](https://github.com/michaeljaya/GrabOx/releases) page (requires **Android 8.0 / API 26** or higher):
+Download the signed 64-bit ARM APK from the [GitHub Releases](https://github.com/michaeljaya/GrabOx/releases) page (requires **Android 8.0 / API 26** or higher):
 
-| APK Variant | Target Devices |
+| APK Release | Architecture |
 | :--- | :--- |
-| `GrabOx-v2.1.7-arm64.apk` | Most modern 64-bit Android phones and tablets (`arm64-v8a`) |
-| `GrabOx-v2.1.7-armeabi-v7a.apk` | Older 32-bit ARM Android devices (`armeabi-v7a`) |
-| `GrabOx-v2.1.7-x86.apk` | x86 Android emulators and x86 devices (`x86`) |
+| `GrabOx-v2.1.8-arm64.apk` | 64-bit ARM Android phones and tablets (`arm64-v8a`) |
 
 GrabOx also checks GitHub Releases for newer verified APKs, syncs `yt-dlp` over the `STABLE` OTA channel, and displays version updates per module inside **About GrabOx → Supporting Components**.
 
@@ -152,7 +150,7 @@ Built with Android Gradle Plugin `8.13.2`, Kotlin `2.2.10`, Jetpack Compose BOM 
 .\gradlew.bat testDebugUnitTest lintDebug assembleDebug
 ```
 
-To produce signed split release APKs (`arm64-v8a`, `armeabi-v7a`, `x86`), add a local `keystore.properties` pointing to your `.jks` signing key and run:
+To produce the signed `arm64-v8a` release APK, add a local `keystore.properties` pointing to your `.jks` signing key and run:
 
 ```powershell
 .\gradlew.bat assembleRelease

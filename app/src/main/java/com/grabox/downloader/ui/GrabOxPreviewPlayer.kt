@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -60,6 +61,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -81,6 +83,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -96,6 +99,7 @@ import com.grabox.downloader.domain.GrabOxStrings
 import com.grabox.downloader.domain.LocalAppStrings
 import com.grabox.downloader.domain.MediaEditConfig
 import com.grabox.downloader.domain.OutputFormat
+import com.grabox.downloader.domain.PreviewStreamCandidate
 import com.grabox.downloader.domain.formatEditTimestamp
 import com.grabox.downloader.ui.theme.LocalGrabOxColors
 import kotlinx.coroutines.delay
@@ -125,6 +129,14 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
     private var dynamicsProcessing: DynamicsProcessing? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var loadedStreamKey: String? = null
+    private var loadedSessionKey: String? = null
+    private var activeCandidates: List<PreviewStreamCandidate> = emptyList()
+    private var activeCandidateIndex: Int = 0
+    private var activeMode: OutputFormat = OutputFormat.MP3
+    private var activeInitialPosMs: Long = 0L
+    private var autoRefreshRequestedForSession: String? = null
+    private var onDurationDiscoveredCallback: ((Long) -> Unit)? = null
+    private var onAutoRefreshStreamsCallback: (() -> Unit)? = null
 
     var isPlaying by mutableStateOf(false)
         private set
@@ -148,7 +160,16 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
         null -> null
     }
 
-    private var onDurationDiscoveredCallback: ((Long) -> Unit)? = null
+    internal fun markAwaitingVideoFrame() {
+        hasRenderedFirstFrame = false
+    }
+
+    internal fun nudgeFrameRefresh() {
+        val state = player.playbackState
+        if ((state == Player.STATE_READY || state == Player.STATE_ENDED) && !player.isPlaying) {
+            player.seekTo(player.currentPosition.coerceAtLeast(0L))
+        }
+    }
 
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
         if (change == AudioManager.AUDIOFOCUS_LOSS ||
@@ -190,6 +211,31 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            val wasTryingToPlay = isPlaying || player.playWhenReady
+            val nextIdx = activeCandidateIndex + 1
+            if (nextIdx < activeCandidates.size) {
+                activeCandidateIndex = nextIdx
+                prepareCandidate(
+                    mode = activeMode,
+                    candidate = activeCandidates[nextIdx],
+                    initialPositionMs = currentPositionMs.takeIf { it > 0L } ?: activeInitialPosMs,
+                    autoPlayOnSwitch = wasTryingToPlay
+                )
+                return
+            }
+
+            val sessionKey = loadedSessionKey
+            val refreshCb = onAutoRefreshStreamsCallback
+            if (sessionKey != null && refreshCb != null && autoRefreshRequestedForSession != sessionKey) {
+                autoRefreshRequestedForSession = sessionKey
+                isBuffering = true
+                isInitialPreparing = true
+                isPlaying = false
+                errorKind = null
+                refreshCb()
+                return
+            }
+
             isBuffering = false
             isInitialPreparing = false
             isPlaying = false
@@ -202,37 +248,65 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
     }
 
     @OptIn(UnstableApi::class)
-    fun bindStream(
+    fun bindCandidates(
+        sessionKey: String,
         mode: OutputFormat,
-        streamUrl: String?,
-        companionAudioUrl: String?,
-        headers: Map<String, String>,
+        candidates: List<PreviewStreamCandidate>,
         initialPositionMs: Long,
         autoPlayOnSwitch: Boolean = false,
-        onDurationDiscovered: (Long) -> Unit
+        onDurationDiscovered: (Long) -> Unit,
+        onAutoRefreshStreams: (() -> Unit)? = null
     ) {
         onDurationDiscoveredCallback = onDurationDiscovered
-        if (!AudioWaveformExtractor.isSafeHttpsStreamUrl(streamUrl)) {
+        onAutoRefreshStreamsCallback = onAutoRefreshStreams
+
+        val safeCandidates = candidates.filter { AudioWaveformExtractor.isSafeHttpsStreamUrl(it.url) }
+        if (safeCandidates.isEmpty()) {
             loadedStreamKey = null
+            activeCandidates = emptyList()
             player.stop()
             player.clearMediaItems()
             isInitialPreparing = false
             errorKind = PreviewErrorKind.UNSAFE_URL
             return
         }
-        val safeStreamUrl = streamUrl!!
 
-        val sortedHeaders = headers.entries.sortedBy { it.key }.joinToString("&") { "${it.key}=${it.value}" }
-        val key = "${mode.name}|$streamUrl|${companionAudioUrl.orEmpty()}|$sortedHeaders"
+        val candidatesKey = safeCandidates.joinToString("|") { c ->
+            val hdrs = c.headers.entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" }
+            "${c.url}#${c.companionAudioUrl.orEmpty()}#${c.isHls}#$hdrs"
+        }
+        val key = "${mode.name}|$candidatesKey"
         if (loadedStreamKey == key && errorKind == null) return
 
+        val resumeAutoPlay = autoPlayOnSwitch || isPlaying || player.playWhenReady
         loadedStreamKey = key
+        loadedSessionKey = "$sessionKey|${mode.name}"
+        activeCandidates = safeCandidates
+        activeCandidateIndex = 0
+        activeMode = mode
+        activeInitialPosMs = initialPositionMs
+
+        prepareCandidate(
+            mode = mode,
+            candidate = safeCandidates[0],
+            initialPositionMs = initialPositionMs,
+            autoPlayOnSwitch = resumeAutoPlay
+        )
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun prepareCandidate(
+        mode: OutputFormat,
+        candidate: PreviewStreamCandidate,
+        initialPositionMs: Long,
+        autoPlayOnSwitch: Boolean
+    ) {
         errorKind = null
         isBuffering = true
         isInitialPreparing = true
         hasRenderedFirstFrame = false
 
-        val cleanHeaderPairs = headers.entries.mapNotNull { (k, v) ->
+        val cleanHeaderPairs = candidate.headers.entries.mapNotNull { (k, v) ->
             val ck = k.replace(Regex("""[\r\n\u0000-\u001F]"""), "").trim()
             val cv = v.replace(Regex("""[\r\n\u0000-\u001F]"""), "").trim()
             if (ck.isNotEmpty() && cv.isNotEmpty()) ck to cv else null
@@ -248,16 +322,40 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
             .setUserAgent(userAgent)
             .setDefaultRequestProperties(filteredHeaders)
             .setAllowCrossProtocolRedirects(false)
-            .setConnectTimeoutMs(12_000)
-            .setReadTimeoutMs(15_000)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(20_000)
 
         val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory)
-        val primarySource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(safeStreamUrl))
+        val primaryIsHls = candidate.isHls ||
+            candidate.url.contains(".m3u8", ignoreCase = true) ||
+            candidate.url.contains("/hls_playlist/", ignoreCase = true)
+        val primaryItem = MediaItem.Builder()
+            .setUri(candidate.url)
+            .apply {
+                if (primaryIsHls) {
+                    setMimeType(MimeTypes.APPLICATION_M3U8)
+                }
+            }
+            .build()
+        val primarySource = mediaSourceFactory.createMediaSource(primaryItem)
+
+        val companionUrl = candidate.companionAudioUrl
         val finalSource = if (mode == OutputFormat.MP4 &&
-            AudioWaveformExtractor.isSafeHttpsStreamUrl(companionAudioUrl) &&
-            companionAudioUrl != safeStreamUrl
+            companionUrl != null &&
+            AudioWaveformExtractor.isSafeHttpsStreamUrl(companionUrl) &&
+            companionUrl != candidate.url
         ) {
-            val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(companionAudioUrl!!))
+            val companionIsHls = companionUrl.contains(".m3u8", ignoreCase = true) ||
+                companionUrl.contains("/hls_playlist/", ignoreCase = true)
+            val audioItem = MediaItem.Builder()
+                .setUri(companionUrl)
+                .apply {
+                    if (companionIsHls) {
+                        setMimeType(MimeTypes.APPLICATION_M3U8)
+                    }
+                }
+                .build()
+            val audioSource = mediaSourceFactory.createMediaSource(audioItem)
             MergingMediaSource(true, primarySource, audioSource)
         } else {
             primarySource
@@ -274,17 +372,52 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
         }
     }
 
-    fun reload(
+    fun resetRetryAndReload(
+        sessionKey: String,
         mode: OutputFormat,
-        streamUrl: String?,
-        companionAudioUrl: String?,
-        headers: Map<String, String>,
+        candidates: List<PreviewStreamCandidate>,
         initialPositionMs: Long,
-        onDurationDiscovered: (Long) -> Unit
+        onDurationDiscovered: (Long) -> Unit,
+        onAutoRefreshStreams: (() -> Unit)? = null
     ) {
         loadedStreamKey = null
+        autoRefreshRequestedForSession = null
         errorKind = null
-        bindStream(mode, streamUrl, companionAudioUrl, headers, initialPositionMs, autoPlayOnSwitch = false, onDurationDiscovered)
+        bindCandidates(
+            sessionKey = sessionKey,
+            mode = mode,
+            candidates = candidates,
+            initialPositionMs = initialPositionMs,
+            autoPlayOnSwitch = false,
+            onDurationDiscovered = onDurationDiscovered,
+            onAutoRefreshStreams = onAutoRefreshStreams
+        )
+    }
+
+    internal fun beginManualRefresh() {
+        loadedStreamKey = null
+        errorKind = null
+        isBuffering = true
+        isInitialPreparing = true
+    }
+
+    internal fun markStreamUnavailableAfterRefresh() {
+        isBuffering = false
+        isInitialPreparing = false
+        isPlaying = false
+        errorKind = PreviewErrorKind.STREAM_UNAVAILABLE
+    }
+
+    internal fun reloadIfStillWaitingAfterRefresh() {
+        if (errorKind == null && isInitialPreparing && loadedStreamKey == null && activeCandidates.isNotEmpty()) {
+            activeCandidateIndex = 0
+            prepareCandidate(
+                mode = activeMode,
+                candidate = activeCandidates[0],
+                initialPositionMs = activeInitialPosMs,
+                autoPlayOnSwitch = false
+            )
+        }
     }
 
     fun togglePlayPause(trimStartMs: Long, trimEndMs: Long) {
@@ -503,19 +636,20 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
 
 @Composable
 fun rememberGrabOxPreviewController(
+    sessionKey: String,
     mode: OutputFormat?,
-    streamUrl: String?,
-    companionAudioUrl: String?,
-    headers: Map<String, String>,
+    candidates: List<PreviewStreamCandidate>,
     editConfig: MediaEditConfig,
     totalDurationMs: Long,
     isActive: Boolean,
-    onDurationDiscovered: (Long) -> Unit
+    onDurationDiscovered: (Long) -> Unit,
+    onAutoRefreshStreams: (() -> Unit)? = null
 ): GrabOxPreviewController {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val controller = remember(context) { GrabOxPreviewController(context) }
     val latestOnDuration by rememberUpdatedState(onDurationDiscovered)
+    val latestOnRefresh by rememberUpdatedState(onAutoRefreshStreams)
     val latestEditConfig by rememberUpdatedState(editConfig)
     val latestTotalDurationMs by rememberUpdatedState(totalDurationMs)
 
@@ -532,16 +666,16 @@ fun rememberGrabOxPreviewController(
         }
     }
 
-    LaunchedEffect(isActive, mode, streamUrl, companionAudioUrl, headers) {
+    LaunchedEffect(isActive, sessionKey, mode, candidates) {
         if (isActive && mode != null) {
-            controller.bindStream(
+            controller.bindCandidates(
+                sessionKey = sessionKey,
                 mode = mode,
-                streamUrl = streamUrl,
-                companionAudioUrl = companionAudioUrl,
-                headers = headers,
+                candidates = candidates,
                 initialPositionMs = latestEditConfig.trimStartMs,
                 autoPlayOnSwitch = false,
-                onDurationDiscovered = { latestOnDuration(it) }
+                onDurationDiscovered = { latestOnDuration(it) },
+                onAutoRefreshStreams = { latestOnRefresh?.invoke() }
             )
         } else {
             controller.pause()
@@ -579,13 +713,39 @@ fun EditMediaPlayerSurface(
 ) {
     val colors = LocalGrabOxColors.current
     val strings = LocalAppStrings.current
+    val currentOrientation = LocalConfiguration.current.orientation
     val effectiveTotalMs = totalDurationMs.takeIf { it > 0L } ?: controller.durationMs
     var showSpinner by remember { mutableStateOf(false) }
     var isFullscreen by rememberSaveable { mutableStateOf(false) }
+    var inlinePlayerView by remember { mutableStateOf<PlayerView?>(null) }
+    var fullscreenPlayerView by remember { mutableStateOf<PlayerView?>(null) }
+
+    val exitFullscreenCleanly: () -> Unit = {
+        fullscreenPlayerView?.player = null
+        controller.markAwaitingVideoFrame()
+        isFullscreen = false
+    }
 
     LaunchedEffect(mode, controller.hasError) {
         if (mode != OutputFormat.MP4 || controller.hasError) {
-            isFullscreen = false
+            exitFullscreenCleanly()
+        }
+    }
+
+    // Rebind the inline TextureView cleanly after exiting fullscreen or rotating back across layout containers
+    LaunchedEffect(isFullscreen, currentOrientation, mode, controller.hasError) {
+        if (mode == OutputFormat.MP4 && !isFullscreen && !controller.hasError) {
+            controller.markAwaitingVideoFrame()
+            withFrameNanos { }
+            inlinePlayerView?.let { pv ->
+                pv.post {
+                    if (!isFullscreen && !controller.hasError) {
+                        pv.player = null
+                        pv.player = controller.player
+                        controller.nudgeFrameRefresh()
+                    }
+                }
+            }
         }
     }
 
@@ -627,10 +787,11 @@ fun EditMediaPlayerSurface(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
-                        player = controller.player
-                    }
+                        player = if (isFullscreen) null else controller.player
+                    }.also { inlinePlayerView = it }
                 },
                 update = { view ->
+                    inlinePlayerView = view
                     val targetPlayer = if (isFullscreen) null else controller.player
                     if (view.player !== targetPlayer) {
                         view.player = targetPlayer
@@ -638,6 +799,12 @@ fun EditMediaPlayerSurface(
                 },
                 onReset = { view ->
                     view.player = null
+                },
+                onRelease = { view ->
+                    view.player = null
+                    if (inlinePlayerView === view) {
+                        inlinePlayerView = null
+                    }
                 },
                 modifier = Modifier.fillMaxSize()
             )
@@ -865,18 +1032,21 @@ fun EditMediaPlayerSurface(
             title = title,
             editConfig = editConfig,
             effectiveTotalMs = effectiveTotalMs,
-            onDismiss = { isFullscreen = false }
+            onRegisterPlayerView = { pv -> fullscreenPlayerView = pv },
+            onDismiss = exitFullscreenCleanly
         )
     }
 }
 
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun FullscreenVideoPreviewDialog(
     controller: GrabOxPreviewController,
     title: String,
     editConfig: MediaEditConfig,
     effectiveTotalMs: Long,
+    onRegisterPlayerView: (PlayerView?) -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = LocalGrabOxColors.current
@@ -944,9 +1114,10 @@ private fun FullscreenVideoPreviewDialog(
                         )
                         player = controller.player
                         keepScreenOn = true
-                    }
+                    }.also { onRegisterPlayerView(it) }
                 },
                 update = { view ->
+                    onRegisterPlayerView(view)
                     if (view.player !== controller.player) {
                         view.player = controller.player
                     }
@@ -955,6 +1126,11 @@ private fun FullscreenVideoPreviewDialog(
                 onReset = { view ->
                     view.player = null
                     view.keepScreenOn = false
+                },
+                onRelease = { view ->
+                    view.player = null
+                    view.keepScreenOn = false
+                    onRegisterPlayerView(null)
                 },
                 modifier = Modifier.fillMaxSize()
             )
@@ -1164,6 +1340,11 @@ private fun FullscreenVideoPreviewDialog(
                             .fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
+                        val sliderColors = SliderDefaults.colors(
+                            thumbColor = colors.accentPrimary,
+                            activeTrackColor = colors.accentPrimary,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.28f)
+                        )
                         Slider(
                             value = sliderFraction,
                             onValueChange = { next ->
@@ -1178,11 +1359,16 @@ private fun FullscreenVideoPreviewDialog(
                                 isScrubbing = false
                             },
                             enabled = effectiveTotalMs > 0L,
-                            colors = SliderDefaults.colors(
-                                thumbColor = colors.accentPrimary,
-                                activeTrackColor = colors.accentPrimary,
-                                inactiveTrackColor = Color.White.copy(alpha = 0.28f)
-                            )
+                            colors = sliderColors,
+                            track = { sliderState ->
+                                SliderDefaults.Track(
+                                    sliderState = sliderState,
+                                    enabled = effectiveTotalMs > 0L,
+                                    colors = sliderColors,
+                                    drawStopIndicator = {},
+                                    thumbTrackGapSize = 0.dp
+                                )
+                            }
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),

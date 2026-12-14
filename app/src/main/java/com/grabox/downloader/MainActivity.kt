@@ -157,7 +157,8 @@ class MainActivity : ComponentActivity() {
                         onSelectLanguage = viewModel::onSelectLanguage,
                         onUpdateEngine = viewModel::updateExtractorEngine,
                         onRefreshUpdateStatus = viewModel::refreshUpdateStatus,
-                        onDismissBanner = viewModel::dismissBanner
+                        onDismissBanner = viewModel::dismissBanner,
+                        onRefreshPreviewStream = viewModel::refreshPreviewStreamsForReady
                     )
 
                         AnimatedVisibility(

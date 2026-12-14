@@ -18,6 +18,7 @@ import com.grabox.downloader.domain.MediaEngine
 import com.grabox.downloader.domain.MediaPreview
 import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.PlatformSource
+import com.grabox.downloader.domain.PreviewStreamCandidate
 import com.grabox.downloader.domain.UrlValidationResult
 import com.grabox.downloader.domain.UrlValidator
 import com.grabox.downloader.domain.VideoQualityOption
@@ -94,20 +95,26 @@ class YoutubeDlMediaEngine(
 
     override suspend fun fetchPreview(
         canonicalUrl: String,
-        platform: PlatformSource
+        platform: PlatformSource,
+        bypassCache: Boolean
     ): Result<MediaPreview> = withContext(Dispatchers.IO) {
         runCatching {
             val normalizedTargetUrl = resolveAllowlistedShortlinkIfNeeded(canonicalUrl)
-            val cached = sessionPreviewCache[normalizedTargetUrl] ?: sessionPreviewCache[canonicalUrl]
-            if (cached != null && (System.currentTimeMillis() - cached.first) < SESSION_PREVIEW_CACHE_MS) {
-                val cachedInfoPath = cached.second.cachedInfoJsonPath
-                if (cachedInfoPath == null || File(cachedInfoPath).exists()) {
-                    return@runCatching cached.second
+            if (bypassCache) {
+                sessionPreviewCache.remove(canonicalUrl)
+                sessionPreviewCache.remove(normalizedTargetUrl)
+            } else {
+                val cached = sessionPreviewCache[normalizedTargetUrl] ?: sessionPreviewCache[canonicalUrl]
+                if (cached != null && (System.currentTimeMillis() - cached.first) < SESSION_PREVIEW_CACHE_MS) {
+                    val cachedInfoPath = cached.second.cachedInfoJsonPath
+                    if (cachedInfoPath == null || File(cachedInfoPath).exists()) {
+                        return@runCatching cached.second
+                    }
                 }
             }
 
             val (preview, jsonPayload) = try {
-                fetchPreviewCore(normalizedTargetUrl, platform)
+                fetchPreviewCore(normalizedTargetUrl, platform, preferFallbackClients = bypassCache)
             } catch (firstErr: Throwable) {
                 if (firstErr is InterruptedException || firstErr is CancellationException) {
                     throw firstErr
@@ -118,7 +125,7 @@ class YoutubeDlMediaEngine(
                     val updateRes = updateExtractor()
                     if (updateRes.isSuccess) {
                         currentCoroutineContext().ensureActive()
-                        fetchPreviewCore(normalizedTargetUrl, platform)
+                        fetchPreviewCore(normalizedTargetUrl, platform, preferFallbackClients = bypassCache)
                     } else {
                         throw firstErr
                     }
@@ -137,9 +144,43 @@ class YoutubeDlMediaEngine(
 
     private suspend fun fetchPreviewCore(
         canonicalUrl: String,
-        platform: PlatformSource
+        platform: PlatformSource,
+        preferFallbackClients: Boolean = false
     ): Pair<MediaPreview, String> {
         return if (platform == PlatformSource.YOUTUBE) {
+            if (preferFallbackClients) {
+                val altResult = runCatching {
+                    fetchAndParsePreview(
+                        canonicalUrl = canonicalUrl,
+                        platform = platform,
+                        youtubePlayerClient = ALT_YOUTUBE_CLIENTS,
+                        retries = 2,
+                        socketTimeoutSeconds = 15
+                    )
+                }.getOrElse { altErr ->
+                    if (altErr is InterruptedException || altErr is CancellationException) {
+                        throw altErr
+                    }
+                    null
+                }
+                val defaultResult = runCatching {
+                    fetchDefaultPreview(canonicalUrl, platform)
+                }.getOrElse { defErr ->
+                    if (defErr is InterruptedException || defErr is CancellationException) {
+                        throw defErr
+                    }
+                    if (altResult != null) return altResult
+                    throw defErr
+                }
+                return if (altResult != null) {
+                    mergeBackupPreviewStreams(
+                        chosen = pickRicherPreviewResult(altResult, defaultResult),
+                        backup = if (altResult === pickRicherPreviewResult(altResult, defaultResult)) defaultResult else altResult
+                    )
+                } else {
+                    defaultResult
+                }
+            }
             try {
                 // visionos/android_sdkless skip slow QuickJS challenges while keeping HD-4K streams
                 val fastResult = fetchAndParsePreview(
@@ -149,10 +190,17 @@ class YoutubeDlMediaEngine(
                     retries = 1,
                     socketTimeoutSeconds = 12
                 )
-                if (shouldRetryYoutubeWithDefaultClients(platform, fastResult.first.videoQualities)) {
+                val needsDefaultFallback = shouldRetryYoutubeWithDefaultClients(platform, fastResult.first.videoQualities) ||
+                    fastResult.first.videoPreviewUrl.isNullOrBlank() ||
+                    fastResult.first.audioPreviewUrl.isNullOrBlank() ||
+                    fastResult.first.videoPreviewCandidates.none { it.companionAudioUrl == null && !it.isHls }
+                if (needsDefaultFallback) {
                     currentCoroutineContext().ensureActive()
                     runCatching {
-                        pickRicherPreviewResult(fastResult, fetchDefaultPreview(canonicalUrl, platform))
+                        val fallbackResult = fetchDefaultPreview(canonicalUrl, platform)
+                        val chosen = pickRicherPreviewResult(fastResult, fallbackResult)
+                        val other = if (chosen === fallbackResult) fastResult else fallbackResult
+                        mergeBackupPreviewStreams(chosen = chosen, backup = other)
                     }.getOrElse { fallbackErr ->
                         if (fallbackErr is InterruptedException || fallbackErr is CancellationException) {
                             throw fallbackErr
@@ -415,7 +463,9 @@ class YoutubeDlMediaEngine(
         val audioUrl: String? = null,
         val videoUrl: String? = null,
         val companionAudioUrl: String? = null,
-        val headers: Map<String, String> = emptyMap()
+        val headers: Map<String, String> = emptyMap(),
+        val videoCandidates: List<PreviewStreamCandidate> = emptyList(),
+        val audioCandidates: List<PreviewStreamCandidate> = emptyList()
     )
 
     private fun resolveFfmpegEnv(): Pair<File, String>? {
@@ -1487,7 +1537,9 @@ class YoutubeDlMediaEngine(
             audioPreviewUrl = previewStreams.audioUrl,
             videoPreviewUrl = previewStreams.videoUrl,
             companionAudioUrl = previewStreams.companionAudioUrl,
-            previewHeaders = previewStreams.headers
+            previewHeaders = previewStreams.headers,
+            audioPreviewCandidates = previewStreams.audioCandidates,
+            videoPreviewCandidates = previewStreams.videoCandidates
         )
     }
 
@@ -1519,7 +1571,9 @@ class YoutubeDlMediaEngine(
                     audioPreviewUrl = entryStreams.audioUrl,
                     videoPreviewUrl = entryStreams.videoUrl,
                     companionAudioUrl = entryStreams.companionAudioUrl,
-                    previewHeaders = entryStreams.headers
+                    previewHeaders = entryStreams.headers,
+                    audioPreviewCandidates = entryStreams.audioCandidates,
+                    videoPreviewCandidates = entryStreams.videoCandidates
                 )
             )
         }
@@ -1546,7 +1600,9 @@ class YoutubeDlMediaEngine(
             audioPreviewUrl = first.audioPreviewUrl,
             videoPreviewUrl = first.videoPreviewUrl,
             companionAudioUrl = first.companionAudioUrl,
-            previewHeaders = first.previewHeaders
+            previewHeaders = first.previewHeaders,
+            audioPreviewCandidates = first.audioPreviewCandidates,
+            videoPreviewCandidates = first.videoPreviewCandidates
         )
     }
 
@@ -2165,6 +2221,29 @@ class YoutubeDlMediaEngine(
             }
         }
 
+        private fun mergeBackupPreviewStreams(
+            chosen: Pair<MediaPreview, String>,
+            backup: Pair<MediaPreview, String>
+        ): Pair<MediaPreview, String> {
+            val primary = chosen.first
+            val extra = backup.first
+            val mergedVideos = (primary.videoPreviewCandidates + extra.videoPreviewCandidates)
+                .distinctBy { it.url to it.companionAudioUrl }
+                .take(6)
+            val mergedAudios = (primary.audioPreviewCandidates + extra.audioPreviewCandidates)
+                .distinctBy { it.url }
+                .take(6)
+            val updated = primary.copy(
+                audioPreviewUrl = primary.audioPreviewUrl ?: extra.audioPreviewUrl,
+                videoPreviewUrl = primary.videoPreviewUrl ?: extra.videoPreviewUrl,
+                companionAudioUrl = primary.companionAudioUrl ?: extra.companionAudioUrl,
+                previewHeaders = primary.previewHeaders.ifEmpty { extra.previewHeaders },
+                videoPreviewCandidates = mergedVideos,
+                audioPreviewCandidates = mergedAudios
+            )
+            return updated to chosen.second
+        }
+
         internal fun formatSec(ms: Long): String =
             String.format(Locale.US, "%.3f", ms.coerceAtLeast(0L) / 1000.0)
 
@@ -2375,6 +2454,7 @@ class YoutubeDlMediaEngine(
                 val abr: Double,
                 val tbr: Double,
                 val isProgressive: Boolean,
+                val isHls: Boolean,
                 val headers: Map<String, String>
             )
 
@@ -2390,7 +2470,15 @@ class YoutubeDlMediaEngine(
                         // Skip image storyboards / thumbnails so video preview never renders a static sheet
                         if (ext in STORYBOARD_EXTS || vcodec == "images") continue
                         val proto = f.optNonNullString("protocol", "").lowercase(Locale.US)
-                        val isHlsOrDash = proto.contains("m3u8") || proto.contains("dash") || url.contains(".m3u8")
+                        // Media3 build bundles ExoPlayer + HLS; skip raw DASH .mpd manifests
+                        val isDashMpd = ext == "mpd" || url.contains(".mpd", ignoreCase = true) || proto.contains("dash_mpd")
+                        if (isDashMpd) continue
+                        val isHls = proto.contains("m3u8") ||
+                            proto.contains("hls") ||
+                            url.contains(".m3u8", ignoreCase = true) ||
+                            url.contains("/hls_playlist/", ignoreCase = true) ||
+                            ext == "m3u8"
+                        val isHlsOrDashSegments = isHls || proto.contains("dash")
                         val fmtHeaders = extractHeadersMap(f.optJSONObject("http_headers"))
                         val merged = baseHeaders.toMutableMap().apply { putAll(fmtHeaders) }
                         val fmtCookie = f.optString("cookies").trim()
@@ -2407,7 +2495,8 @@ class YoutubeDlMediaEngine(
                                 height = f.optInt("height", 0),
                                 abr = f.optDouble("abr", 0.0).takeIf { !it.isNaN() } ?: 0.0,
                                 tbr = f.optDouble("tbr", 0.0).takeIf { !it.isNaN() } ?: 0.0,
-                                isProgressive = !isHlsOrDash,
+                                isProgressive = !isHlsOrDashSegments,
+                                isHls = isHls,
                                 headers = merged
                             )
                         )
@@ -2436,13 +2525,22 @@ class YoutubeDlMediaEngine(
                 ?: progMuxed.filter { it.ext == "mp4" && it.height in 1..1080 }.maxByOrNull { it.height }
                 ?: progMuxed.maxByOrNull { it.tbr }
 
+            val altProgMuxed = progMuxed
+                .filter { it.url != chosenProgMuxed?.url && it.ext == "mp4" }
+                .sortedWith(compareByDescending<Candidate> { it.isH264() }.thenBy { kotlin.math.abs(it.height - 480) })
+                .firstOrNull()
+
             val audioOnly = candidates.filter { it.vcodec == "none" && it.acodec != "none" }
             val progAudioOnly = audioOnly.filter { it.isProgressive }
-            val chosenAudioOnly = progAudioOnly
+            val chosenM4aAudio = progAudioOnly
                 .filter { it.ext == "m4a" || it.acodec.startsWith("mp4a") }
                 .maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
+            val chosenAudioOnly = chosenM4aAudio
                 ?: progAudioOnly.maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
                 ?: audioOnly.maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
+            val altProgAudio = progAudioOnly
+                .filter { it.url != chosenAudioOnly?.url }
+                .maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
 
             val videoOnly = candidates.filter { it.vcodec != "none" && it.acodec == "none" }
             val progVideoOnly = videoOnly.filter { it.isProgressive }
@@ -2453,14 +2551,17 @@ class YoutubeDlMediaEngine(
                 ?: progVideoOnly.filter { it.ext == "mp4" && it.height in 1..1080 }.maxByOrNull { it.height }
                 ?: progVideoOnly.maxByOrNull { it.height }
 
-            val hlsFallbackMuxed = anyMuxed.filter { !it.isProgressive }.maxByOrNull { it.height }
+            val hlsFallbackMuxed = anyMuxed.filter { it.isHls }.maxByOrNull { it.height }
+                ?: candidates.filter { it.isHls && it.vcodec != "none" }.maxByOrNull { it.height }
+            val hlsAudioOnly = candidates.filter { it.isHls && it.vcodec == "none" }.maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
 
             val topUrl = (entry ?: root).optString("url").trim()
                 .takeIf { url ->
                     AudioWaveformExtractor.isSafeHttpsStreamUrl(url) &&
                         !url.endsWith(".jpg", ignoreCase = true) &&
                         !url.endsWith(".png", ignoreCase = true) &&
-                        !url.endsWith(".webp", ignoreCase = true)
+                        !url.endsWith(".webp", ignoreCase = true) &&
+                        !url.contains(".mpd", ignoreCase = true)
                 }
 
             val (resolvedVideo, resolvedCompanionAudio) = when {
@@ -2476,11 +2577,76 @@ class YoutubeDlMediaEngine(
                 ?: chosenAudioOnly?.headers
                 ?: baseHeaders
 
+            val videoCandidateList = buildList {
+                chosenProgMuxed?.let {
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false))
+                }
+                if (chosenProgVideoOnly != null) {
+                    val compUrl = chosenM4aAudio?.url ?: chosenAudioOnly?.url
+                    add(
+                        PreviewStreamCandidate(
+                            url = chosenProgVideoOnly.url,
+                            companionAudioUrl = compUrl,
+                            headers = chosenProgVideoOnly.headers,
+                            isHls = false
+                        )
+                    )
+                }
+                altProgMuxed?.let {
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false))
+                }
+                hlsFallbackMuxed?.let {
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = true))
+                }
+                chosenProgVideoOnly?.let {
+                    // Mute video fallback when companion audio fails or 403s
+                    add(PreviewStreamCandidate(url = it.url, companionAudioUrl = null, headers = it.headers, isHls = false))
+                }
+                if (topUrl != null) {
+                    val topIsHls = topUrl.contains(".m3u8", ignoreCase = true) || topUrl.contains("/hls_playlist/", ignoreCase = true)
+                    add(
+                        PreviewStreamCandidate(
+                            url = topUrl,
+                            companionAudioUrl = if (topIsHls) null else chosenAudioOnly?.url,
+                            headers = baseHeaders,
+                            isHls = topIsHls
+                        )
+                    )
+                }
+            }.distinctBy { it.url to it.companionAudioUrl }.take(6)
+
+            val audioCandidateList = buildList {
+                chosenAudioOnly?.let {
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = it.isHls))
+                }
+                altProgAudio?.let {
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = it.isHls))
+                }
+                chosenProgMuxed?.let {
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false))
+                }
+                altProgMuxed?.let {
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false))
+                }
+                hlsAudioOnly?.let {
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = true))
+                }
+                hlsFallbackMuxed?.let {
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = true))
+                }
+                if (topUrl != null) {
+                    val topIsHls = topUrl.contains(".m3u8", ignoreCase = true) || topUrl.contains("/hls_playlist/", ignoreCase = true)
+                    add(PreviewStreamCandidate(url = topUrl, headers = baseHeaders, isHls = topIsHls))
+                }
+            }.distinctBy { it.url }.take(6)
+
             return PreviewStreams(
                 audioUrl = resolvedAudio,
                 videoUrl = resolvedVideo,
                 companionAudioUrl = resolvedCompanionAudio,
-                headers = resolvedHeaders
+                headers = resolvedHeaders,
+                videoCandidates = videoCandidateList,
+                audioCandidates = audioCandidateList
             )
         }
 

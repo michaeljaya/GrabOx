@@ -39,15 +39,15 @@ import kotlin.math.sqrt
 object AudioWaveformExtractor {
 
     const val DEFAULT_BIN_COUNT = 64
-    private const val MAX_EXTRACT_WALL_MS = 6_000L
+    private const val MAX_EXTRACT_WALL_MS = 8_000L
     private const val MAX_WAVEFORM_DOWNLOAD_BYTES = 2L * 1024L * 1024L
     private const val SHORT_AUDIO_MAX_DURATION_US = 45_000_000L // cache <= 45s audio locally; longer streams split across parallel workers
-    private const val SEEK_SAMPLE_WINDOWS = 16
+    private const val SEEK_SAMPLE_WINDOWS = 32
     private const val PARALLEL_WAVEFORM_WORKERS = 4
-    private const val HLS_SAMPLE_WINDOWS = 14
+    private const val HLS_SAMPLE_WINDOWS = 16
     private const val MAX_PLAYLIST_BYTES = 262_144
     private const val RANGE_PAGE_SIZE = 65_536
-    private const val MAX_CACHED_RANGE_PAGES = 48
+    private const val MAX_CACHED_RANGE_PAGES = 128
     private val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
     private val controlCharRegex = Regex("""[\r\n\u0000-\u001F]""")
     private val contentRangeTotalRegex = Regex("""^bytes\s+\d+-\d+/(\d+)$""", RegexOption.IGNORE_CASE)
@@ -170,7 +170,7 @@ object AudioWaveformExtractor {
                 )
             }
 
-            return decodeBySeekWindowsParallel(
+            val seekSamples = decodeBySeekWindowsParallel(
                 streamUrl = streamUrl,
                 headers = headers,
                 rangeSource = rangeSource,
@@ -181,6 +181,17 @@ object AudioWaveformExtractor {
                 binCount = binCount,
                 deadlineMs = decodeDeadlineMs
             )
+            if (seekSamples is WaveformState.Ready) {
+                runCatching {
+                    val vCount = seekSamples.peaks.size
+                    val tailFlat = seekSamples.peaks.takeLast(8).distinct().size
+                    Log.d(
+                        "GrabOxWave",
+                        "Container stats durUs=$durationUs containerDurUs=$containerDurUs size=${rangeSource?.size ?: -1L} full=${seekSamples.hasFullCoverage} bins=$vCount tailDistinct=$tailFlat"
+                    )
+                }
+            }
+            return seekSamples
         } finally {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
@@ -530,23 +541,24 @@ object AudioWaveformExtractor {
             extractor.seekTo(seekTargetUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
             codec.flush()
 
+            val windowDeadlineMs = minOf(deadlineMs, System.currentTimeMillis() + 900L)
             var packetsQueued = 0
             var framesDecoded = 0
             var loops = 0
-            while (framesDecoded < 2 && loops < 18) {
+            while (framesDecoded < 2 && loops < 72) {
                 currentCoroutineContext().ensureActive()
-                if (System.currentTimeMillis() >= deadlineMs && stepIdx >= 1) break
+                if (System.currentTimeMillis() >= windowDeadlineMs && stepIdx >= 1) break
                 loops++
 
                 var fed = 0
-                while (packetsQueued < 3 && fed < 3) {
+                while (packetsQueued < 6 && fed < 4) {
                     val inIdx = codec.dequeueInputBuffer(0L)
                     if (inIdx < 0) break
                     val inBuf = codec.getInputBuffer(inIdx) ?: break
                     val sz = extractor.readSampleData(inBuf, 0)
                     if (sz < 0) {
                         codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        packetsQueued = 3
+                        packetsQueued = 6
                     } else {
                         codec.queueInputBuffer(inIdx, 0, sz, extractor.sampleTime.coerceAtLeast(0L), 0)
                         extractor.advance()
@@ -555,7 +567,7 @@ object AudioWaveformExtractor {
                     fed++
                 }
 
-                var outIdx = codec.dequeueOutputBuffer(info, if (fed > 0) 0L else 1_200L)
+                var outIdx = codec.dequeueOutputBuffer(info, if (fed > 0) 0L else 8_000L)
                 while (outIdx >= 0 || outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         val outFmt = codec.outputFormat
@@ -587,16 +599,23 @@ object AudioWaveformExtractor {
         }
     }
 
-    private fun finalizeSeekBuckets(buckets: List<SeekSampleBucket>, binCount: Int): WaveformState {
+    internal fun finalizeSeekBuckets(buckets: List<SeekSampleBucket>, binCount: Int): WaveformState {
         val merged = mergeSeekSampleBuckets(buckets, binCount)
         if (merged.visited.none { it }) return WaveformState.Unavailable
         val rmsArray = DoubleArray(binCount) { i ->
             if (merged.counts[i] > 0) sqrt(merged.sumSq[i] / merged.counts[i]) else 0.0
         }
+        val visitedCount = merged.visited.count { it }
+        val firstVisitedBin = merged.visited.indexOfFirst { it }
+        val lastVisitedBin = merged.visited.indexOfLast { it }
+        val hasFullCoverage = lastVisitedBin >= (binCount * 3) / 4 &&
+            firstVisitedBin <= binCount / 4 &&
+            visitedCount >= 6
         return WaveformState.Ready(
             peaks = normalizeWaveformBins(rmsArray, merged.peaks, merged.visited, binCount),
             isRealAudio = true,
-            hasAudio = true
+            hasAudio = true,
+            hasFullCoverage = hasFullCoverage
         )
     }
 
@@ -1131,8 +1150,8 @@ object AudioWaveformExtractor {
                         if (!isSafeHttpsStreamUrl(current)) return@runCatching null
                         val conn = (URL(current).openConnection() as HttpURLConnection).apply {
                             instanceFollowRedirects = false
-                            connectTimeout = 3_500
-                            readTimeout = 4_000
+                            connectTimeout = 5_000
+                            readTimeout = 6_000
                             setRequestProperty("Range", "bytes=$startByte-$endByte")
                             setRequestProperty("Accept-Encoding", "identity")
                             for ((k, v) in currentHeaders) {

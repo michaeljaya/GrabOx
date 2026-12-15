@@ -60,7 +60,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -612,13 +611,13 @@ fun EditSectionPanel(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    OutlinedButton(
+                    Button(
                         onClick = onResetEdit,
                         shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, studioContainerBorder),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = colors.surface,
-                            contentColor = colors.textPrimary
+                        elevation = null,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accentTint,
+                            contentColor = colors.onAccentTint
                         ),
                         contentPadding = PaddingValues(horizontal = 12.dp),
                         modifier = Modifier
@@ -634,7 +633,8 @@ fun EditSectionPanel(
                         Text(
                             text = strings.resetLabel,
                             style = MaterialTheme.typography.labelLarge,
-                            maxLines = 1
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
 

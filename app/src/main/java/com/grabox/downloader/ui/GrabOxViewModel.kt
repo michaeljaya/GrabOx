@@ -456,7 +456,7 @@ class GrabOxViewModel(
                 }
                 add(cand.url to hdrs)
             }
-        }.distinctBy { it.first }.take(4)
+        }.distinctBy { it.first }.take(6)
 
         val dedicatedAudioUrl = listOfNotNull(companionAudioUrl, audioUrl)
             .firstOrNull { it.isNotBlank() && it != videoUrl }
@@ -493,15 +493,32 @@ class GrabOxViewModel(
 
         waveformJob = viewModelScope.launch {
             var extracted: WaveformState = WaveformState.Unavailable
-            for ((attemptUrl, attemptHeaders) in orderedAttempts) {
-                extracted = AudioWaveformExtractor.extractWaveform(
+            var bestPartial: WaveformState.Ready? = null
+            for ((idx, pair) in orderedAttempts.withIndex()) {
+                val (attemptUrl, attemptHeaders) = pair
+                val candidateState = AudioWaveformExtractor.extractWaveform(
                     streamUrl = attemptUrl,
                     headers = attemptHeaders,
                     expectedDurationMs = durationMs,
                     preferSeekSampling = preferSeekSampling,
                     cacheDir = getApplication<Application>().cacheDir
                 )
-                if (extracted is WaveformState.Ready) break
+                android.util.Log.d(
+                    "GrabOxWave",
+                    "Attempt #$idx urlHost=${runCatching { java.net.URI(attemptUrl).host }.getOrNull()} state=$candidateState"
+                )
+                if (candidateState is WaveformState.Ready) {
+                    if (candidateState.hasFullCoverage || !candidateState.hasAudio) {
+                        extracted = candidateState
+                        break
+                    }
+                    if (bestPartial == null) {
+                        bestPartial = candidateState
+                    }
+                }
+            }
+            if (extracted !is WaveformState.Ready && bestPartial != null) {
+                extracted = bestPartial
             }
             if (extracted is WaveformState.Ready) {
                 if (waveformCache.size >= 16) {
@@ -1096,11 +1113,21 @@ class GrabOxViewModel(
                         if (stage != lastServiceStage || (now - lastServiceUpdateMs) >= 450L) {
                             lastServiceStage = stage
                             lastServiceUpdateMs = now
+                            val notifProgress = if (
+                                stage == JobStatus.QUEUED ||
+                                stage == JobStatus.FETCHING_STREAM ||
+                                (stage == JobStatus.DOWNLOADING && pct < 0.5f) ||
+                                (stage == JobStatus.PROCESSING_FFMPEG && pct < 90.5f)
+                            ) {
+                                -1
+                            } else {
+                                pct.toInt()
+                            }
                             DownloadForegroundService.startOrUpdate(
                                 context = appContext,
                                 title = job.title,
                                 detail = detail,
-                                progressPercent = if (stage == JobStatus.PROCESSING_FFMPEG) -1 else pct.toInt(),
+                                progressPercent = notifProgress,
                                 language = _uiState.value.language
                             )
                         }

@@ -3198,20 +3198,49 @@ private fun CompactJobRow(
 
             when {
                 !job.status.isTerminal -> {
-                    Text(
-                        text = "${job.outputFormat.extension.uppercase()} ${strings.formatQualityLabel(job.qualityLabel)} · ${strings.formatJobStatusDetail(job)}",
-                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                        color = colors.textSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                    val isIndeterminate = job.status == JobStatus.QUEUED ||
+                        job.status == JobStatus.FETCHING_STREAM ||
+                        (job.status == JobStatus.DOWNLOADING && job.progressPercent < 0.5f) ||
+                        (job.status == JobStatus.PROCESSING_FFMPEG && job.progressPercent < 90.5f)
+                    val targetFraction = (job.progressPercent / 100f).coerceIn(0f, 1f)
+                    val animatedProgress by animateFloatAsState(
+                        targetValue = if (isIndeterminate) 0f else targetFraction.coerceAtLeast(0.02f),
+                        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                        label = "jobDownloadProgress"
                     )
-                    if (job.status == JobStatus.DOWNLOADING) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${job.outputFormat.extension.uppercase()} ${strings.formatQualityLabel(job.qualityLabel)}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Text(
+                            text = "· ${strings.formatJobStatusDetail(job)}",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFeatureSettings = "tnum",
+                                fontWeight = FontWeight.Medium
+                            ),
+                            color = if (job.status == JobStatus.DOWNLOADING || job.status == JobStatus.PROCESSING_FFMPEG) {
+                                colors.accentPrimary
+                            } else {
+                                colors.textSecondary
+                            },
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    if (isIndeterminate) {
                         LinearProgressIndicator(
-                            progress = { (job.progressPercent / 100f).coerceIn(0f, 1f) },
                             color = colors.accentPrimary,
                             trackColor = colors.surfaceMuted,
                             gapSize = 0.dp,
-                            drawStopIndicator = {},
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(4.dp)
@@ -3219,9 +3248,11 @@ private fun CompactJobRow(
                         )
                     } else {
                         LinearProgressIndicator(
+                            progress = { animatedProgress },
                             color = colors.accentPrimary,
                             trackColor = colors.surfaceMuted,
                             gapSize = 0.dp,
+                            drawStopIndicator = {},
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(4.dp)

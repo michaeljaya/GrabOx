@@ -11,6 +11,7 @@ import android.media.AudioManager
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
@@ -86,6 +87,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -187,6 +189,14 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
         override fun onPlaybackStateChanged(playbackState: Int) {
             isBuffering = playbackState == Player.STATE_BUFFERING
             if (playbackState == Player.STATE_READY) {
+                if (activeMode == OutputFormat.MP4 &&
+                    activeCandidates.getOrNull(activeCandidateIndex)?.hasAudio == true &&
+                    !hasAudibleTrackSelected()
+                ) {
+                    Log.w("GrabOxPreview", "MP4 candidate #$activeCandidateIndex had no audio track, trying next candidate")
+                    advanceToNextCandidateOrRefresh(player.playWhenReady)
+                    return
+                }
                 isInitialPreparing = false
                 errorKind = null
                 val dur = player.duration
@@ -201,6 +211,18 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
             }
         }
 
+        override fun onTracksChanged(tracks: Tracks) {
+            if (activeMode == OutputFormat.MP4 &&
+                player.playbackState == Player.STATE_READY &&
+                activeCandidates.getOrNull(activeCandidateIndex)?.hasAudio == true &&
+                tracks.groups.isNotEmpty() &&
+                !hasAudibleTrackSelected(tracks)
+            ) {
+                Log.w("GrabOxPreview", "MP4 candidate #$activeCandidateIndex lost audio track on track change")
+                advanceToNextCandidateOrRefresh(player.playWhenReady)
+            }
+        }
+
         @OptIn(UnstableApi::class)
         override fun onAudioSessionIdChanged(audioSessionId: Int) {
             rebuildAudioEffects(audioSessionId)
@@ -212,35 +234,46 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
 
         override fun onPlayerError(error: PlaybackException) {
             val wasTryingToPlay = isPlaying || player.playWhenReady
-            val nextIdx = activeCandidateIndex + 1
-            if (nextIdx < activeCandidates.size) {
-                activeCandidateIndex = nextIdx
-                prepareCandidate(
-                    mode = activeMode,
-                    candidate = activeCandidates[nextIdx],
-                    initialPositionMs = currentPositionMs.takeIf { it > 0L } ?: activeInitialPosMs,
-                    autoPlayOnSwitch = wasTryingToPlay
-                )
-                return
-            }
-
-            val sessionKey = loadedSessionKey
-            val refreshCb = onAutoRefreshStreamsCallback
-            if (sessionKey != null && refreshCb != null && autoRefreshRequestedForSession != sessionKey) {
-                autoRefreshRequestedForSession = sessionKey
-                isBuffering = true
-                isInitialPreparing = true
-                isPlaying = false
-                errorKind = null
-                refreshCb()
-                return
-            }
-
-            isBuffering = false
-            isInitialPreparing = false
-            isPlaying = false
-            errorKind = PreviewErrorKind.STREAM_UNAVAILABLE
+            Log.w("GrabOxPreview", "Candidate #$activeCandidateIndex playback error (${error.errorCodeName}): ${error.message}")
+            advanceToNextCandidateOrRefresh(wasTryingToPlay)
         }
+    }
+
+    private fun hasAudibleTrackSelected(tracks: Tracks = player.currentTracks): Boolean {
+        val groups = tracks.groups
+        if (groups.isEmpty()) return true
+        return groups.any { it.type == C.TRACK_TYPE_AUDIO && it.isSupported }
+    }
+
+    private fun advanceToNextCandidateOrRefresh(wasTryingToPlay: Boolean) {
+        val nextIdx = activeCandidateIndex + 1
+        if (nextIdx < activeCandidates.size) {
+            activeCandidateIndex = nextIdx
+            prepareCandidate(
+                mode = activeMode,
+                candidate = activeCandidates[nextIdx],
+                initialPositionMs = currentPositionMs.takeIf { it > 0L } ?: activeInitialPosMs,
+                autoPlayOnSwitch = wasTryingToPlay
+            )
+            return
+        }
+
+        val sessionKey = loadedSessionKey
+        val refreshCb = onAutoRefreshStreamsCallback
+        if (sessionKey != null && refreshCb != null && autoRefreshRequestedForSession != sessionKey) {
+            autoRefreshRequestedForSession = sessionKey
+            isBuffering = true
+            isInitialPreparing = true
+            isPlaying = false
+            errorKind = null
+            refreshCb()
+            return
+        }
+
+        isBuffering = false
+        isInitialPreparing = false
+        isPlaying = false
+        errorKind = PreviewErrorKind.STREAM_UNAVAILABLE
     }
 
     init {
@@ -295,18 +328,8 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
     }
 
     @OptIn(UnstableApi::class)
-    private fun prepareCandidate(
-        mode: OutputFormat,
-        candidate: PreviewStreamCandidate,
-        initialPositionMs: Long,
-        autoPlayOnSwitch: Boolean
-    ) {
-        errorKind = null
-        isBuffering = true
-        isInitialPreparing = true
-        hasRenderedFirstFrame = false
-
-        val cleanHeaderPairs = candidate.headers.entries.mapNotNull { (k, v) ->
+    private fun buildHttpFactory(rawHeaders: Map<String, String>): DefaultHttpDataSource.Factory {
+        val cleanHeaderPairs = rawHeaders.entries.mapNotNull { (k, v) ->
             val ck = k.replace(Regex("""[\r\n\u0000-\u001F]"""), "").trim()
             val cv = v.replace(Regex("""[\r\n\u0000-\u001F]"""), "").trim()
             if (ck.isNotEmpty() && cv.isNotEmpty()) ck to cv else null
@@ -318,14 +341,27 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
             ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36"
 
         val filteredHeaders = cleanHeaderPairs.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
-        val httpFactory = DefaultHttpDataSource.Factory()
+        return DefaultHttpDataSource.Factory()
             .setUserAgent(userAgent)
             .setDefaultRequestProperties(filteredHeaders)
             .setAllowCrossProtocolRedirects(false)
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(20_000)
+    }
 
-        val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory)
+    @OptIn(UnstableApi::class)
+    private fun prepareCandidate(
+        mode: OutputFormat,
+        candidate: PreviewStreamCandidate,
+        initialPositionMs: Long,
+        autoPlayOnSwitch: Boolean
+    ) {
+        errorKind = null
+        isBuffering = true
+        isInitialPreparing = true
+        hasRenderedFirstFrame = false
+
+        val mediaSourceFactory = DefaultMediaSourceFactory(buildHttpFactory(candidate.headers))
         val primaryIsHls = candidate.isHls ||
             candidate.url.contains(".m3u8", ignoreCase = true) ||
             candidate.url.contains("/hls_playlist/", ignoreCase = true)
@@ -345,7 +381,8 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
             AudioWaveformExtractor.isSafeHttpsStreamUrl(companionUrl) &&
             companionUrl != candidate.url
         ) {
-            val companionIsHls = companionUrl.contains(".m3u8", ignoreCase = true) ||
+            val companionIsHls = candidate.companionAudioIsHls ||
+                companionUrl.contains(".m3u8", ignoreCase = true) ||
                 companionUrl.contains("/hls_playlist/", ignoreCase = true)
             val audioItem = MediaItem.Builder()
                 .setUri(companionUrl)
@@ -355,8 +392,11 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
                     }
                 }
                 .build()
-            val audioSource = mediaSourceFactory.createMediaSource(audioItem)
-            MergingMediaSource(true, primarySource, audioSource)
+            val audioFactory = DefaultMediaSourceFactory(
+                buildHttpFactory(candidate.companionAudioHeaders.ifEmpty { candidate.headers })
+            )
+            val audioSource = audioFactory.createMediaSource(audioItem)
+            MergingMediaSource(true, true, primarySource, audioSource)
         } else {
             primarySource
         }

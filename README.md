@@ -39,7 +39,7 @@ Download the signed 64-bit ARM APK from the [GitHub Releases](https://github.com
 
 | APK Release | Architecture |
 | :--- | :--- |
-| `GrabOx-v2.1.8-arm64.apk` | 64-bit ARM Android phones and tablets (`arm64-v8a`) |
+| `GrabOx-v2.1.9-arm64.apk` | 64-bit ARM Android phones and tablets (`arm64-v8a`) |
 
 GrabOx also checks GitHub Releases for newer verified APKs, syncs `yt-dlp` over the `STABLE` OTA channel, and displays version updates per module inside **About GrabOx → Supporting Components**.
 

@@ -1,6 +1,7 @@
 package com.grabox.downloader.data
 
 import android.media.AudioFormat
+import com.grabox.downloader.domain.WaveformState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -210,5 +211,25 @@ class AudioWaveformExtractorTest {
         assertFalse(AudioWaveformExtractor.isSafeHttpsStreamUrl("https://192.168.1.10/stream.mp4"))
         assertFalse(AudioWaveformExtractor.isSafeHttpsStreamUrl("https://user:pass@cdn.example.com/a.mp4"))
         assertTrue(AudioWaveformExtractor.isSafeHttpsStreamUrl("https://rr2.googlevideo.com/videoplayback"))
+    }
+
+    @Test
+    fun `detects partial tail cutoff versus full coverage when finalizing seek buckets`() {
+        val bins = 64
+        val partialBucket = AudioWaveformExtractor.SeekSampleBucket.empty(bins).apply {
+            for (b in 1..33 step 2) {
+                accumulate(b, AudioWaveformExtractor.PcmStats(sumSquares = 0.25 * 50, sampleCount = 50, maxAbs = 0.6f))
+            }
+        }
+        val partialState = AudioWaveformExtractor.finalizeSeekBuckets(listOf(partialBucket), bins) as WaveformState.Ready
+        assertFalse(partialState.hasFullCoverage)
+
+        val fullBucket = AudioWaveformExtractor.SeekSampleBucket.empty(bins).apply {
+            for (b in 1..63 step 2) {
+                accumulate(b, AudioWaveformExtractor.PcmStats(sumSquares = 0.25 * 50, sampleCount = 50, maxAbs = 0.6f))
+            }
+        }
+        val fullState = AudioWaveformExtractor.finalizeSeekBuckets(listOf(fullBucket), bins) as WaveformState.Ready
+        assertTrue(fullState.hasFullCoverage)
     }
 }

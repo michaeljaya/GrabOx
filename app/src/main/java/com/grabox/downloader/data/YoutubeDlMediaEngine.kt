@@ -190,10 +190,13 @@ class YoutubeDlMediaEngine(
                     retries = 1,
                     socketTimeoutSeconds = 12
                 )
+                val hasMuxedProgressiveVideo = fastResult.first.videoPreviewCandidates.any {
+                    it.hasAudio && it.companionAudioUrl == null && !it.isHls
+                }
                 val needsDefaultFallback = shouldRetryYoutubeWithDefaultClients(platform, fastResult.first.videoQualities) ||
                     fastResult.first.videoPreviewUrl.isNullOrBlank() ||
                     fastResult.first.audioPreviewUrl.isNullOrBlank() ||
-                    fastResult.first.videoPreviewCandidates.none { it.companionAudioUrl == null && !it.isHls }
+                    !hasMuxedProgressiveVideo
                 if (needsDefaultFallback) {
                     currentCoroutineContext().ensureActive()
                     runCatching {
@@ -276,6 +279,13 @@ class YoutubeDlMediaEngine(
             }
             if (platform == PlatformSource.YOUTUBE && !youtubePlayerClient.isNullOrBlank()) {
                 addOption("--extractor-args", "youtube:player_client=$youtubePlayerClient")
+            }
+            if (platform == PlatformSource.YOUTUBE &&
+                (youtubePlayerClient.isNullOrBlank() ||
+                    youtubePlayerClient.contains("web") ||
+                    youtubePlayerClient.contains("tv"))
+            ) {
+                resolveQuickJsRuntimeArg()?.let { addOption("--js-runtimes", it) }
             }
             addOption("--socket-timeout", socketTimeoutSeconds)
         }
@@ -519,15 +529,13 @@ class YoutubeDlMediaEngine(
                     return inputFile
                 }
                 val str = grabOxStringsFor(activeLanguage)
-                onProgress(
-                    99f,
-                    JobStatus.PROCESSING_FFMPEG,
-                    if (activeLanguage == AppLanguage.ENG) {
-                        "Trimming & processing MP3 audio ($audioKbps kbps)..."
-                    } else {
-                        "Memangkas & memproses audio MP3 ($audioKbps kbps)..."
-                    }
-                )
+                val mp3Detail = if (activeLanguage == AppLanguage.ENG) {
+                    "Trimming & processing MP3 audio ($audioKbps kbps)..."
+                } else {
+                    "Memangkas & memproses audio MP3 ($audioKbps kbps)..."
+                }
+                val expectedOutDurMs = norm.effectiveClipDurationMs(actualDurationMs).takeIf { it > 0L } ?: actualDurationMs
+                onProgress(92f, JobStatus.PROCESSING_FFMPEG, mp3Detail)
                 val outMp3 = File(workDir, "edited_${System.currentTimeMillis()}.mp3")
                 val cmd = buildAudioEditCommand(
                     ffmpegBin = ffmpegBin.absolutePath,
@@ -537,7 +545,24 @@ class YoutubeDlMediaEngine(
                     actualDurationMs = actualDurationMs,
                     audioKbps = audioKbps
                 )
-                if (!runCancellableFfmpegCommand(jobId, cmd, ldLibPath, outMp3)) {
+                if (!runCancellableFfmpegCommand(
+                        jobId = jobId,
+                        cmd = cmd,
+                        ldLibPath = ldLibPath,
+                        expectedOutput = outMp3,
+                        expectedDurationMs = expectedOutDurMs
+                    ) { frac, etaSec ->
+                        val lang = activeLanguage
+                        val base = if (lang == AppLanguage.ENG) {
+                            "Trimming & processing MP3 audio"
+                        } else {
+                            "Memangkas & memproses audio MP3"
+                        }
+                        val pct = (92f + frac.coerceIn(0f, 1f) * 7f).coerceIn(92f, 99f)
+                        val etaSuffix = etaSec?.takeIf { it > 0L }?.let { " • ${formatCompactEta(it, lang)}" }.orEmpty()
+                        onProgress(pct, JobStatus.PROCESSING_FFMPEG, String.format(Locale.US, "%s %.0f%%%s", base, pct, etaSuffix))
+                    }
+                ) {
                     outMp3.delete()
                     checkNotCancelled(jobId)
                     throw IOException("FFmpeg gagal memproses edit audio MP3.")
@@ -549,16 +574,14 @@ class YoutubeDlMediaEngine(
                 if (!needsTrim && !needsAudioFx) {
                     return inputFile
                 }
-                onProgress(
-                    99f,
-                    JobStatus.PROCESSING_FFMPEG,
-                    if (activeLanguage == AppLanguage.ENG) {
-                        "Trimming & processing MP4 video..."
-                    } else {
-                        "Memangkas & memproses video MP4..."
-                    }
-                )
+                val mp4Detail = if (activeLanguage == AppLanguage.ENG) {
+                    "Trimming & processing MP4 video..."
+                } else {
+                    "Memangkas & memproses video MP4..."
+                }
+                onProgress(92f, JobStatus.PROCESSING_FFMPEG, mp4Detail)
                 var currentFile = inputFile
+                val expectedClipDurMs = norm.effectiveClipDurationMs(actualDurationMs).takeIf { it > 0L } ?: actualDurationMs
                 if (needsTrim) {
                     val trimmedFile = File(workDir, "trim_mp4_${System.currentTimeMillis()}.mp4")
                     val clipDurMs = norm.effectiveClipDurationMs(actualDurationMs)
@@ -569,7 +592,26 @@ class YoutubeDlMediaEngine(
                         trimStartMs = norm.trimStartMs,
                         clipDurationMs = clipDurMs
                     )
-                    if (!runCancellableFfmpegCommand(jobId, trimCmd, ldLibPath, trimmedFile)) {
+                    val stageBasePct = 92f
+                    val stageSpanPct = if (needsAudioFx) 3f else 7f
+                    if (!runCancellableFfmpegCommand(
+                            jobId = jobId,
+                            cmd = trimCmd,
+                            ldLibPath = ldLibPath,
+                            expectedOutput = trimmedFile,
+                            expectedDurationMs = expectedClipDurMs
+                        ) { frac, etaSec ->
+                            val lang = activeLanguage
+                            val base = if (lang == AppLanguage.ENG) {
+                                "Trimming & processing MP4 video"
+                            } else {
+                                "Memangkas & memproses video MP4"
+                            }
+                            val pct = (stageBasePct + frac.coerceIn(0f, 1f) * stageSpanPct).coerceIn(92f, 99f)
+                            val etaSuffix = etaSec?.takeIf { it > 0L }?.let { " • ${formatCompactEta(it, lang)}" }.orEmpty()
+                            onProgress(pct, JobStatus.PROCESSING_FFMPEG, String.format(Locale.US, "%s %.0f%%%s", base, pct, etaSuffix))
+                        }
+                    ) {
                         trimmedFile.delete()
                         checkNotCancelled(jobId)
                         throw IOException("FFmpeg gagal memangkas video MP4.")
@@ -594,7 +636,26 @@ class YoutubeDlMediaEngine(
                         volumePercent = norm.volumePercent,
                         clipDurationMs = currentDurMs
                     )
-                    if (!runCancellableFfmpegCommand(jobId, fxCmd, ldLibPath, fxFile)) {
+                    val stageBasePct = if (needsTrim) 95f else 92f
+                    val stageSpanPct = 99f - stageBasePct
+                    if (!runCancellableFfmpegCommand(
+                            jobId = jobId,
+                            cmd = fxCmd,
+                            ldLibPath = ldLibPath,
+                            expectedOutput = fxFile,
+                            expectedDurationMs = currentDurMs
+                        ) { frac, etaSec ->
+                            val lang = activeLanguage
+                            val base = if (lang == AppLanguage.ENG) {
+                                "Trimming & processing MP4 video"
+                            } else {
+                                "Memangkas & memproses video MP4"
+                            }
+                            val pct = (stageBasePct + frac.coerceIn(0f, 1f) * stageSpanPct).coerceIn(stageBasePct, 99f)
+                            val etaSuffix = etaSec?.takeIf { it > 0L }?.let { " • ${formatCompactEta(it, lang)}" }.orEmpty()
+                            onProgress(pct, JobStatus.PROCESSING_FFMPEG, String.format(Locale.US, "%s %.0f%%%s", base, pct, etaSuffix))
+                        }
+                    ) {
                         fxFile.delete()
                         checkNotCancelled(jobId)
                         throw IOException("FFmpeg gagal memproses efek audio pada MP4.")
@@ -643,7 +704,9 @@ class YoutubeDlMediaEngine(
         jobId: String,
         cmd: List<String>,
         ldLibPath: String,
-        expectedOutput: File
+        expectedOutput: File,
+        expectedDurationMs: Long = 0L,
+        onFfmpegProgress: ((fraction: Float, etaSeconds: Long?) -> Unit)? = null
     ): Boolean {
         if (cancelledJobIds.contains(jobId)) return false
         return runCatching {
@@ -653,11 +716,61 @@ class YoutubeDlMediaEngine(
             }.start()
             activeFfmpegProcesses[jobId] = process
             try {
-                val output = process.inputStream.bufferedReader().readText()
+                val tailBuffer = StringBuilder()
+                val lineBuf = StringBuilder()
+                val startedMs = System.currentTimeMillis()
+                var detectedDurationMs = expectedDurationMs
+                var lastEmitMs = 0L
+                process.inputStream.bufferedReader().use { reader ->
+                    val charBuf = CharArray(256)
+                    while (true) {
+                        val read = reader.read(charBuf)
+                        if (read < 0) break
+                        for (i in 0 until read) {
+                            val ch = charBuf[i]
+                            if (ch == '\n' || ch == '\r') {
+                                if (lineBuf.isNotEmpty()) {
+                                    val line = lineBuf.toString()
+                                    lineBuf.setLength(0)
+                                    if (tailBuffer.length > 2048) {
+                                        tailBuffer.delete(0, tailBuffer.length - 1024)
+                                    }
+                                    tailBuffer.append(line).append('\n')
+                                    if (detectedDurationMs <= 0L) {
+                                        val parsedDur = parseFfmpegDurationMs(line)
+                                        if (parsedDur > 0L) detectedDurationMs = parsedDur
+                                    }
+                                    if (onFfmpegProgress != null && detectedDurationMs > 0L) {
+                                        val curTimeMs = parseFfmpegTimeMs(line)
+                                        val now = System.currentTimeMillis()
+                                        if (curTimeMs != null && curTimeMs > 0L && (now - lastEmitMs) >= 240L) {
+                                            lastEmitMs = now
+                                            val frac = (curTimeMs.toDouble() / detectedDurationMs.toDouble())
+                                                .toFloat()
+                                                .coerceIn(0f, 1f)
+                                            val elapsedSec = ((now - startedMs) / 1000.0).coerceAtLeast(0.4)
+                                            val etaSec = if (frac >= 0.03f && frac < 0.99f) {
+                                                (((1.0 - frac) / (frac / elapsedSec)).toLong()).coerceIn(1L, 3599L)
+                                            } else {
+                                                null
+                                            }
+                                            onFfmpegProgress(frac, etaSec)
+                                        }
+                                    }
+                                }
+                            } else {
+                                lineBuf.append(ch)
+                            }
+                        }
+                    }
+                }
+                if (lineBuf.isNotEmpty()) {
+                    tailBuffer.append(lineBuf.toString())
+                }
                 val exitCode = process.waitFor()
                 val ok = exitCode == 0 && expectedOutput.exists() && expectedOutput.length() > 0L
                 if (!ok) {
-                    android.util.Log.w("GrabOxEngine", "FFmpeg edit exited ($exitCode): ${output.takeLast(600)}")
+                    android.util.Log.w("GrabOxEngine", "FFmpeg edit exited ($exitCode): ${tailBuffer.toString().takeLast(600)}")
                 }
                 ok
             } finally {
@@ -1090,6 +1203,9 @@ class YoutubeDlMediaEngine(
             if (useYoutubeAltClient && infoJsonPath == null) {
                 addOption("--extractor-args", "youtube:player_client=$ALT_YOUTUBE_CLIENTS")
             }
+            if (job.platform == PlatformSource.YOUTUBE && infoJsonPath == null) {
+                resolveQuickJsRuntimeArg()?.let { addOption("--js-runtimes", it) }
+            }
             addOption("--socket-timeout", 20)
             addOption("--retries", 3)
             addOption("--fragment-retries", 3)
@@ -1104,7 +1220,14 @@ class YoutubeDlMediaEngine(
                 OutputFormat.MP3 -> {
                     val isEditRawAudio = job.editConfig?.isApplied == true
                     val kbps = job.audioBitrate?.kbps ?: 320
-                    addOption("-f", "bestaudio/best[height<=720]/best")
+                    addOption(
+                        "-f",
+                        if (useRelaxedFormat) {
+                            "bestaudio[ext=m4a]/bestaudio/best[height<=720]/best"
+                        } else {
+                            "bestaudio/best[height<=720]/best"
+                        }
+                    )
                     if (!isEditRawAudio) {
                         addOption("-x")
                         addOption("--audio-format", "mp3")
@@ -1151,34 +1274,80 @@ class YoutubeDlMediaEngine(
         job: DownloadJob,
         onProgress: (progressPercent: Float, status: JobStatus, detail: String) -> Unit
     ) {
+        val startedMs = System.currentTimeMillis()
+        var passIndex = 0
+        var maxRawInPass = 0f
+        var maxMappedPct = 0f
+        var smoothedEtaSec = -1.0
+
         engineLock.read {
             YoutubeDL.getInstance().execute(request, job.id) { progress, etaSeconds, line ->
-                val cleanLine = line.orEmpty()
-                val isPostProcessing = cleanLine.contains("[ExtractAudio]") ||
-                    cleanLine.contains("[Merger]") ||
-                    cleanLine.contains("[EmbedThumbnail]") ||
-                    cleanLine.contains("[Metadata]") ||
-                    cleanLine.contains("[ThumbnailsConvertor]")
+                val cleanLine = line.orEmpty().trimStart()
+                val isPostProcessing = cleanLine.startsWith("[ExtractAudio]") ||
+                    cleanLine.startsWith("[Merger]") ||
+                    cleanLine.startsWith("[EmbedThumbnail]") ||
+                    cleanLine.startsWith("[Metadata]") ||
+                    cleanLine.startsWith("[ThumbnailsConvertor]")
 
-                val str = grabOxStringsFor(activeLanguage)
+                val lang = activeLanguage
+                val str = grabOxStringsFor(lang)
                 if (isPostProcessing) {
+                    maxMappedPct = maxOf(maxMappedPct, 91f)
                     val detail = when (job.outputFormat) {
-                        OutputFormat.MP3 -> if (activeLanguage == AppLanguage.ENG) {
+                        OutputFormat.MP3 -> if (lang == AppLanguage.ENG) {
                             "Converting MP3 (${job.qualityLabel})..."
                         } else {
                             "Mengonversi MP3 (${job.qualityLabel})..."
                         }
                         OutputFormat.MP4 -> str.statusMergingMp4
                     }
-                    onProgress(99f, JobStatus.PROCESSING_FFMPEG, detail)
+                    onProgress(maxMappedPct, JobStatus.PROCESSING_FFMPEG, detail)
                 } else {
-                    val pct = if (progress >= 0f) progress.coerceIn(0f, 99f) else 0f
-                    val unit = if (activeLanguage == AppLanguage.ENG) "s" else "d"
-                    val etaText = if (etaSeconds > 0L) " • ${etaSeconds}$unit" else ""
+                    if (progress < 0f) {
+                        if (maxMappedPct < 0.5f) {
+                            onProgress(0f, JobStatus.DOWNLOADING, str.statusConnecting)
+                        }
+                        return@execute
+                    }
+
+                    if (job.outputFormat == OutputFormat.MP4 && passIndex == 0 && progress < 15f && maxRawInPass >= 80f) {
+                        passIndex = 1
+                        maxRawInPass = progress
+                    } else {
+                        maxRawInPass = maxOf(maxRawInPass, progress)
+                    }
+
+                    val mapped = mapDownloadPassProgress(
+                        outputFormat = job.outputFormat,
+                        passIndex = passIndex,
+                        rawPercent = progress
+                    )
+                    maxMappedPct = maxOf(maxMappedPct, mapped)
+
+                    val resolvedEtaSec = if (etaSeconds > 0L) {
+                        smoothedEtaSec = if (smoothedEtaSec <= 0.0) {
+                            etaSeconds.toDouble()
+                        } else {
+                            (0.68 * smoothedEtaSec) + (0.32 * etaSeconds.toDouble())
+                        }
+                        kotlin.math.round(smoothedEtaSec).toLong().coerceAtLeast(1L)
+                    } else {
+                        val elapsedSec = ((System.currentTimeMillis() - startedMs) / 1000.0)
+                        if (elapsedSec >= 1.5 && maxMappedPct >= 2f && maxMappedPct < 98.5f) {
+                            kotlin.math.round((100.0 - maxMappedPct) / (maxMappedPct / elapsedSec))
+                                .toLong()
+                                .coerceIn(1L, 35_999L)
+                        } else {
+                            0L
+                        }
+                    }
+
+                    val etaLabel = formatCompactEta(resolvedEtaSec, lang)
+                    val etaText = if (etaLabel.isNotEmpty()) " • $etaLabel" else ""
                     onProgress(
-                        pct,
+                        maxMappedPct,
                         JobStatus.DOWNLOADING,
-                        String.format(Locale.US, "${str.statusDownloadingPrefix} %.0f%%%s", pct, etaText)
+                        String.format(Locale.US, "${str.statusDownloadingPrefix} %.0f%%%s", maxMappedPct, etaText)
                     )
                 }
             }
@@ -1211,19 +1380,27 @@ class YoutubeDlMediaEngine(
         runCatching {
             ensureInitialized().getOrThrow()
             sessionUpdatedComponents.clear()
-            val ytdlpStatus = engineLock.write {
+            var ytdlpUpdated = engineLock.write {
                 repairMissingNativePackagesLocked()
-                YoutubeDL.getInstance().updateYoutubeDL(
-                    appContext,
-                    YoutubeDL.UpdateChannel._STABLE
-                )
+                val status = runCatching {
+                    YoutubeDL.getInstance().updateYoutubeDL(
+                        appContext,
+                        YoutubeDL.UpdateChannel._STABLE
+                    )
+                }.getOrNull()
+                status == YoutubeDL.UpdateStatus.DONE
+            }
+            if (!ytdlpUpdated) {
+                ytdlpUpdated = engineLock.write {
+                    tryDirectVerifiedYtdlpUpdateLocked()
+                }
             }
             val (upstreamBundle, upstreamMedia3) = checkStableUpstreamComponentVersions()
             markAutoUpdateChecked()
             val snapshot = refreshEngineStatusSnapshot(
                 upstreamBundle = upstreamBundle,
                 upstreamMedia3 = upstreamMedia3,
-                ytdlpOtaUpdated = ytdlpStatus == YoutubeDL.UpdateStatus.DONE,
+                ytdlpOtaUpdated = ytdlpUpdated,
                 trackVersionChanges = true
             )
             if (snapshot.updatedComponents.isNotEmpty()) {
@@ -1248,7 +1425,15 @@ class YoutubeDlMediaEngine(
         // Let immediate user interaction (paste + Periksa) run unblocked before holding write lock
         kotlinx.coroutines.delay(1500L)
         val lock = engineLock.writeLock()
-        if (!lock.tryLock()) {
+        var locked = false
+        for (attempt in 0 until 3) {
+            if (lock.tryLock()) {
+                locked = true
+                break
+            }
+            kotlinx.coroutines.delay(2000L)
+        }
+        if (!locked) {
             // Do not permanently mark attempted if another request currently holds readLock
             return@withContext Result.success(false)
         }
@@ -1257,10 +1442,16 @@ class YoutubeDlMediaEngine(
             runCatching {
                 ensureInitialized().getOrThrow()
                 repairMissingNativePackagesLocked()
-                val status = YoutubeDL.getInstance().updateYoutubeDL(
-                    appContext,
-                    YoutubeDL.UpdateChannel._STABLE
-                )
+                val status = runCatching {
+                    YoutubeDL.getInstance().updateYoutubeDL(
+                        appContext,
+                        YoutubeDL.UpdateChannel._STABLE
+                    )
+                }.getOrNull()
+                var otaUpdated = status == YoutubeDL.UpdateStatus.DONE
+                if (!otaUpdated) {
+                    otaUpdated = tryDirectVerifiedYtdlpUpdateLocked()
+                }
                 val (upstreamBundle, upstreamMedia3) = runCatching {
                     checkStableUpstreamComponentVersions()
                 }.getOrDefault(null to null)
@@ -1268,14 +1459,131 @@ class YoutubeDlMediaEngine(
                 val snap = refreshEngineStatusSnapshot(
                     upstreamBundle = upstreamBundle,
                     upstreamMedia3 = upstreamMedia3,
-                    ytdlpOtaUpdated = status == YoutubeDL.UpdateStatus.DONE,
+                    ytdlpOtaUpdated = otaUpdated,
                     trackVersionChanges = true
                 )
-                status == YoutubeDL.UpdateStatus.DONE || snap.updatedComponents.isNotEmpty()
+                otaUpdated || snap.updatedComponents.isNotEmpty()
             }
         } finally {
             lock.unlock()
         }
+    }
+
+    private fun tryDirectVerifiedYtdlpUpdateLocked(): Boolean {
+        val currentVersion = getExtractorVersion()
+        val latestTag = fetchLatestYtdlpTagFromRedirect() ?: return false
+        if (currentVersion != null && !AppReleaseChecker.isVersionNewer(latestTag, currentVersion)) {
+            return false
+        }
+        val baseDownloadUrl = "https://github.com/yt-dlp/yt-dlp/releases/download/$latestTag"
+        val sumsBytes = downloadAllowedGitHubReleaseBytes(
+            initialUrl = "$baseDownloadUrl/SHA2-256SUMS",
+            maxBytes = 256 * 1024L
+        ) ?: return false
+        val expectedSha = parseYtdlpSha256Sums(String(sumsBytes, Charsets.UTF_8)) ?: return false
+
+        val ytdlpDir = File(appContext.noBackupFilesDir, "youtubedl-android/yt-dlp").apply { mkdirs() }
+        val targetFile = File(ytdlpDir, "yt-dlp")
+        val tempFile = File(ytdlpDir, "yt-dlp.tmp.${System.currentTimeMillis()}")
+        return try {
+            val binBytes = downloadAllowedGitHubReleaseBytes(
+                initialUrl = "$baseDownloadUrl/yt-dlp",
+                maxBytes = MAX_YTDLP_BINARY_BYTES
+            ) ?: return false
+            if (binBytes.size < 1_000_000 || !looksLikeYtdlpZipApp(binBytes)) {
+                return false
+            }
+            val actualSha = MessageDigest.getInstance("SHA-256")
+                .digest(binBytes)
+                .joinToString("") { "%02x".format(it) }
+            if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                android.util.Log.w("GrabOxEngine", "Direct yt-dlp SHA-256 mismatch for $latestTag")
+                return false
+            }
+            tempFile.writeBytes(binBytes)
+            tempFile.setExecutable(true, false)
+            if (targetFile.exists() && !targetFile.delete()) {
+                tempFile.delete()
+                return false
+            }
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                targetFile.setExecutable(true, false)
+                tempFile.delete()
+            }
+            true
+        } catch (_: Throwable) {
+            tempFile.delete()
+            false
+        }
+    }
+
+    private fun fetchLatestYtdlpTagFromRedirect(): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(YTDLP_RELEASES_LATEST_URL).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                setRequestProperty("User-Agent", "GrabOx-Android")
+            }
+            val code = conn.responseCode
+            val loc = if (code in 300..399) conn.getHeaderField("Location").orEmpty() else conn.url.toString()
+            val candidateTag = loc.substringAfter("/releases/tag/", "").substringBefore('?').substringBefore('/').trim()
+            candidateTag.takeIf { ytdlpDateTagRegex.matches(it) }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun downloadAllowedGitHubReleaseBytes(initialUrl: String, maxBytes: Long): ByteArray? {
+        var current = initialUrl
+        return runCatching {
+            repeat(5) { hop ->
+                val uri = URI(current)
+                val host = uri.host?.lowercase()?.trimEnd('.') ?: return@runCatching null
+                if (!uri.scheme.equals("https", ignoreCase = true) || host !in ALLOWED_YTDLP_RELEASE_HOSTS) {
+                    return@runCatching null
+                }
+                val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 10_000
+                    readTimeout = 20_000
+                    setRequestProperty("User-Agent", "GrabOx-Android")
+                }
+                try {
+                    val code = conn.responseCode
+                    if (code in 300..399 && hop < 4) {
+                        val loc = conn.getHeaderField("Location").orEmpty()
+                        if (loc.isBlank()) return@runCatching null
+                        current = uri.resolve(loc).toString()
+                    } else if (code in 200..299) {
+                        val contentLen = conn.contentLengthLong
+                        if (contentLen > maxBytes) return@runCatching null
+                        val out = java.io.ByteArrayOutputStream()
+                        BufferedInputStream(conn.inputStream, 32 * 1024).use { input ->
+                            val buf = ByteArray(32 * 1024)
+                            var total = 0L
+                            while (true) {
+                                val r = input.read(buf)
+                                if (r <= 0) break
+                                total += r
+                                if (total > maxBytes) return@runCatching null
+                                out.write(buf, 0, r)
+                            }
+                        }
+                        return@runCatching out.toByteArray()
+                    } else {
+                        return@runCatching null
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            null
+        }.getOrNull()
     }
 
     private fun areNativePackagesPresent(): Boolean {
@@ -1465,6 +1773,11 @@ class YoutubeDlMediaEngine(
         ).joinToString(":") { it.absolutePath }
         val (_, out) = runProcessWithTimeout(listOf(pyBin.absolutePath, "--version"), ldLibPath, 5L)
         return Regex("""Python\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)""").find(out)?.groupValues?.getOrNull(1)
+    }
+
+    private fun resolveQuickJsRuntimeArg(): String? {
+        val qjsBin = File(appContext.applicationInfo.nativeLibraryDir, "libqjs.so").takeIf { it.exists() } ?: return null
+        return "quickjs:${qjsBin.absolutePath}"
     }
 
     private fun probeQuickJsVersion(): String? {
@@ -1733,6 +2046,15 @@ class YoutubeDlMediaEngine(
             "https://repo1.maven.org/maven2/io/github/junkfood02/youtubedl-android/library/maven-metadata.xml"
         const val MAVEN_MEDIA3_METADATA_URL =
             "https://dl.google.com/dl/android/maven2/androidx/media3/media3-exoplayer/maven-metadata.xml"
+        const val YTDLP_RELEASES_LATEST_URL =
+            "https://github.com/yt-dlp/yt-dlp/releases/latest"
+        private const val MAX_YTDLP_BINARY_BYTES = 16L * 1024L * 1024L
+        private val ALLOWED_YTDLP_RELEASE_HOSTS = setOf(
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com"
+        )
+        private val ytdlpDateTagRegex = Regex("""^20\d{2}\.\d{2}\.\d{2}(?:\.\d+)?$""")
         const val ENGINE_PREFS = "grabox_engine_prefs"
         const val KEY_LAST_AUTO_UPDATE_MS = "last_auto_update_check_ms"
         const val KEY_SEEN_BASELINES = "seen_component_baselines"
@@ -2206,14 +2528,48 @@ class YoutubeDlMediaEngine(
             return maxHeight <= MIN_EXPECTED_YOUTUBE_HD_HEIGHT
         }
 
+        internal fun parseYtdlpSha256Sums(sumsText: String): String? {
+            for (line in sumsText.lineSequence()) {
+                val parts = line.trim().split(Regex("""\s+"""))
+                if (parts.size >= 2 && parts[1] == "yt-dlp" && parts[0].matches(Regex("""[0-9a-fA-F]{64}"""))) {
+                    return parts[0].lowercase(Locale.US)
+                }
+            }
+            return null
+        }
+
+        internal fun looksLikeYtdlpZipApp(bytes: ByteArray): Boolean {
+            if (bytes.size < 32) return false
+            val head = String(bytes, 0, minOf(64, bytes.size), Charsets.US_ASCII)
+            if (!head.startsWith("#!")) return false
+            val scanLimit = minOf(bytes.size - 3, 256)
+            for (i in 0 until scanLimit) {
+                if (bytes[i] == 'P'.code.toByte() &&
+                    bytes[i + 1] == 'K'.code.toByte() &&
+                    bytes[i + 2] == 3.toByte() &&
+                    bytes[i + 3] == 4.toByte()
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
         internal fun <T> pickRicherPreviewResult(
             primary: Pair<MediaPreview, T>,
             fallback: Pair<MediaPreview, T>
         ): Pair<MediaPreview, T> {
             val primaryMax = primary.first.videoQualities.maxOfOrNull { it.height } ?: 0
             val fallbackMax = fallback.first.videoQualities.maxOfOrNull { it.height } ?: 0
+            val primaryHasMuxed = primary.first.videoPreviewCandidates.any {
+                it.hasAudio && it.companionAudioUrl == null && !it.isHls
+            }
+            val fallbackHasMuxed = fallback.first.videoPreviewCandidates.any {
+                it.hasAudio && it.companionAudioUrl == null && !it.isHls
+            }
             return if (fallbackMax > primaryMax ||
-                (fallbackMax == primaryMax && fallback.first.videoQualities.size > primary.first.videoQualities.size)
+                (fallbackMax == primaryMax && fallback.first.videoQualities.size > primary.first.videoQualities.size) ||
+                (fallbackMax == primaryMax && fallbackHasMuxed && !primaryHasMuxed)
             ) {
                 fallback
             } else {
@@ -2227,21 +2583,73 @@ class YoutubeDlMediaEngine(
         ): Pair<MediaPreview, String> {
             val primary = chosen.first
             val extra = backup.first
-            val mergedVideos = (primary.videoPreviewCandidates + extra.videoPreviewCandidates)
+            val combinedVideos = (primary.videoPreviewCandidates + extra.videoPreviewCandidates)
                 .distinctBy { it.url to it.companionAudioUrl }
-                .take(6)
+            val audibleVideos = combinedVideos.filter { it.hasAudio }
+            val silentVideos = combinedVideos.filter { !it.hasAudio }
+            val orderedAudible = audibleVideos.filter { it.companionAudioUrl == null && !it.isHls } +
+                audibleVideos.filter { it.companionAudioUrl != null || it.isHls }
+            val mergedVideos = (orderedAudible.ifEmpty { silentVideos }).take(8)
             val mergedAudios = (primary.audioPreviewCandidates + extra.audioPreviewCandidates)
                 .distinctBy { it.url }
-                .take(6)
+                .take(8)
+            val bestVideoCandidate = mergedVideos.firstOrNull()
             val updated = primary.copy(
                 audioPreviewUrl = primary.audioPreviewUrl ?: extra.audioPreviewUrl,
-                videoPreviewUrl = primary.videoPreviewUrl ?: extra.videoPreviewUrl,
-                companionAudioUrl = primary.companionAudioUrl ?: extra.companionAudioUrl,
-                previewHeaders = primary.previewHeaders.ifEmpty { extra.previewHeaders },
+                videoPreviewUrl = bestVideoCandidate?.url ?: primary.videoPreviewUrl ?: extra.videoPreviewUrl,
+                companionAudioUrl = bestVideoCandidate?.companionAudioUrl ?: primary.companionAudioUrl ?: extra.companionAudioUrl,
+                previewHeaders = bestVideoCandidate?.headers?.ifEmpty { primary.previewHeaders } ?: primary.previewHeaders.ifEmpty { extra.previewHeaders },
                 videoPreviewCandidates = mergedVideos,
                 audioPreviewCandidates = mergedAudios
             )
             return updated to chosen.second
+        }
+
+        internal fun formatCompactEta(etaSeconds: Long, language: AppLanguage): String {
+            if (etaSeconds <= 0L) return ""
+            val isEng = language == AppLanguage.ENG
+            val secUnit = if (isEng) "s" else "d"
+            val hourUnit = if (isEng) "h" else "j"
+            return when {
+                etaSeconds < 60L -> "${etaSeconds}$secUnit"
+                etaSeconds < 3_600L -> {
+                    val m = etaSeconds / 60L
+                    val s = etaSeconds % 60L
+                    if (s == 0L) "${m}m" else "${m}m ${s}$secUnit"
+                }
+                else -> {
+                    val h = etaSeconds / 3_600L
+                    val m = (etaSeconds % 3_600L) / 60L
+                    "${h}$hourUnit ${m}m"
+                }
+            }
+        }
+
+        internal fun mapDownloadPassProgress(
+            outputFormat: OutputFormat,
+            passIndex: Int,
+            rawPercent: Float
+        ): Float {
+            val cleanRaw = rawPercent.coerceIn(0f, 100f)
+            return when (outputFormat) {
+                OutputFormat.MP3 -> (cleanRaw * 0.90f).coerceIn(0f, 90f)
+                OutputFormat.MP4 -> if (passIndex <= 0) {
+                    (cleanRaw * 0.85f).coerceIn(0f, 85f)
+                } else {
+                    (85f + cleanRaw * 0.06f).coerceIn(85f, 91f)
+                }
+            }
+        }
+
+        internal fun parseFfmpegTimeMs(ffmpegLine: String): Long? {
+            val match = Regex("""time=(\d+):(\d{2}):(\d{2})(?:\.(\d+))?""").find(ffmpegLine)
+                ?: return null
+            val h = match.groupValues[1].toLongOrNull() ?: 0L
+            val m = match.groupValues[2].toLongOrNull() ?: 0L
+            val s = match.groupValues[3].toLongOrNull() ?: 0L
+            val fracRaw = match.groupValues[4].padEnd(3, '0').take(3)
+            val ms = fracRaw.toLongOrNull() ?: 0L
+            return ((h * 3600L) + (m * 60L) + s) * 1000L + ms
         }
 
         internal fun formatSec(ms: Long): String =
@@ -2532,15 +2940,19 @@ class YoutubeDlMediaEngine(
 
             val audioOnly = candidates.filter { it.vcodec == "none" && it.acodec != "none" }
             val progAudioOnly = audioOnly.filter { it.isProgressive }
-            val chosenM4aAudio = progAudioOnly
+            val orderedProgM4a = progAudioOnly
                 .filter { it.ext == "m4a" || it.acodec.startsWith("mp4a") }
-                .maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
-            val chosenAudioOnly = chosenM4aAudio
-                ?: progAudioOnly.maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
+                .sortedWith(
+                    compareBy<Candidate> { it.formatId.contains("drc", ignoreCase = true) }
+                        .thenByDescending { it.abr.coerceAtLeast(it.tbr) }
+                )
+            val orderedProgOther = progAudioOnly
+                .filter { cand -> orderedProgM4a.none { it.url == cand.url } }
+                .sortedByDescending { it.abr.coerceAtLeast(it.tbr) }
+            val orderedProgAudios = (orderedProgM4a + orderedProgOther).distinctBy { it.url }
+
+            val chosenAudioOnly = orderedProgAudios.firstOrNull()
                 ?: audioOnly.maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
-            val altProgAudio = progAudioOnly
-                .filter { it.url != chosenAudioOnly?.url }
-                .maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
 
             val videoOnly = candidates.filter { it.vcodec != "none" && it.acodec == "none" }
             val progVideoOnly = videoOnly.filter { it.isProgressive }
@@ -2554,6 +2966,7 @@ class YoutubeDlMediaEngine(
             val hlsFallbackMuxed = anyMuxed.filter { it.isHls }.maxByOrNull { it.height }
                 ?: candidates.filter { it.isHls && it.vcodec != "none" }.maxByOrNull { it.height }
             val hlsAudioOnly = candidates.filter { it.isHls && it.vcodec == "none" }.maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
+            val mediaHasAnyAudio = audioOnly.isNotEmpty() || anyMuxed.isNotEmpty()
 
             val topUrl = (entry ?: root).optString("url").trim()
                 .takeIf { url ->
@@ -2567,7 +2980,10 @@ class YoutubeDlMediaEngine(
             val (resolvedVideo, resolvedCompanionAudio) = when {
                 chosenProgMuxed != null -> chosenProgMuxed.url to null
                 chosenProgVideoOnly != null -> chosenProgVideoOnly.url to chosenAudioOnly?.url
-                hlsFallbackMuxed != null -> hlsFallbackMuxed.url to null
+                hlsFallbackMuxed != null -> {
+                    val comp = if (hlsFallbackMuxed.acodec == "none") (hlsAudioOnly ?: chosenAudioOnly)?.url else null
+                    hlsFallbackMuxed.url to comp
+                }
                 else -> topUrl to chosenAudioOnly?.url
             }
             val resolvedAudio = chosenAudioOnly?.url ?: resolvedVideo
@@ -2579,66 +2995,102 @@ class YoutubeDlMediaEngine(
 
             val videoCandidateList = buildList {
                 chosenProgMuxed?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false))
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false, hasAudio = true))
                 }
                 if (chosenProgVideoOnly != null) {
-                    val compUrl = chosenM4aAudio?.url ?: chosenAudioOnly?.url
+                    val pairingAudios = orderedProgAudios.take(2).ifEmpty { listOfNotNull(chosenAudioOnly) }
+                    for (audioCand in pairingAudios) {
+                        add(
+                            PreviewStreamCandidate(
+                                url = chosenProgVideoOnly.url,
+                                companionAudioUrl = audioCand.url,
+                                headers = chosenProgVideoOnly.headers,
+                                companionAudioHeaders = audioCand.headers,
+                                companionAudioIsHls = audioCand.isHls,
+                                isHls = false,
+                                hasAudio = true
+                            )
+                        )
+                    }
+                }
+                altProgMuxed?.let {
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false, hasAudio = true))
+                }
+                hlsFallbackMuxed?.let { h ->
+                    val needsCompanion = h.acodec == "none"
+                    val hlsCompanion = if (needsCompanion) (hlsAudioOnly ?: chosenAudioOnly) else null
+                    val hlsHasAudio = !needsCompanion || hlsCompanion != null
+                    if (hlsHasAudio || !mediaHasAnyAudio) {
+                        add(
+                            PreviewStreamCandidate(
+                                url = h.url,
+                                companionAudioUrl = hlsCompanion?.url,
+                                headers = h.headers,
+                                companionAudioHeaders = hlsCompanion?.headers ?: h.headers,
+                                companionAudioIsHls = hlsCompanion?.isHls == true,
+                                isHls = true,
+                                hasAudio = hlsHasAudio
+                            )
+                        )
+                    }
+                }
+                if (topUrl != null) {
+                    val topIsHls = topUrl.contains(".m3u8", ignoreCase = true) || topUrl.contains("/hls_playlist/", ignoreCase = true)
+                    val topComp = if (topIsHls) null else chosenAudioOnly
+                    val topHasAudio = topIsHls || topComp != null || !mediaHasAnyAudio
+                    if (topHasAudio || !mediaHasAnyAudio) {
+                        add(
+                            PreviewStreamCandidate(
+                                url = topUrl,
+                                companionAudioUrl = topComp?.url,
+                                headers = baseHeaders,
+                                companionAudioHeaders = topComp?.headers ?: baseHeaders,
+                                companionAudioIsHls = topComp?.isHls == true,
+                                isHls = topIsHls,
+                                hasAudio = topHasAudio
+                            )
+                        )
+                    }
+                }
+                if (!mediaHasAnyAudio && chosenProgVideoOnly != null) {
                     add(
                         PreviewStreamCandidate(
                             url = chosenProgVideoOnly.url,
-                            companionAudioUrl = compUrl,
+                            companionAudioUrl = null,
                             headers = chosenProgVideoOnly.headers,
-                            isHls = false
+                            isHls = false,
+                            hasAudio = false
                         )
                     )
                 }
-                altProgMuxed?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false))
-                }
-                hlsFallbackMuxed?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = true))
-                }
-                chosenProgVideoOnly?.let {
-                    // Mute video fallback when companion audio fails or 403s
-                    add(PreviewStreamCandidate(url = it.url, companionAudioUrl = null, headers = it.headers, isHls = false))
-                }
-                if (topUrl != null) {
-                    val topIsHls = topUrl.contains(".m3u8", ignoreCase = true) || topUrl.contains("/hls_playlist/", ignoreCase = true)
-                    add(
-                        PreviewStreamCandidate(
-                            url = topUrl,
-                            companionAudioUrl = if (topIsHls) null else chosenAudioOnly?.url,
-                            headers = baseHeaders,
-                            isHls = topIsHls
-                        )
-                    )
-                }
-            }.distinctBy { it.url to it.companionAudioUrl }.take(6)
+            }.distinctBy { it.url to it.companionAudioUrl }.take(8)
 
             val audioCandidateList = buildList {
-                chosenAudioOnly?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = it.isHls))
+                for (audioCand in orderedProgAudios.take(3)) {
+                    add(PreviewStreamCandidate(url = audioCand.url, headers = audioCand.headers, isHls = audioCand.isHls, hasAudio = true))
                 }
-                altProgAudio?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = it.isHls))
+                if (orderedProgAudios.isEmpty()) {
+                    chosenAudioOnly?.let {
+                        add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = it.isHls, hasAudio = true))
+                    }
                 }
                 chosenProgMuxed?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false))
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false, hasAudio = true))
                 }
                 altProgMuxed?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false))
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false, hasAudio = true))
                 }
                 hlsAudioOnly?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = true))
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = true, hasAudio = true))
                 }
                 hlsFallbackMuxed?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = true))
+                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = true, hasAudio = true))
                 }
                 if (topUrl != null) {
                     val topIsHls = topUrl.contains(".m3u8", ignoreCase = true) || topUrl.contains("/hls_playlist/", ignoreCase = true)
-                    add(PreviewStreamCandidate(url = topUrl, headers = baseHeaders, isHls = topIsHls))
+                    add(PreviewStreamCandidate(url = topUrl, headers = baseHeaders, isHls = topIsHls, hasAudio = true))
                 }
-            }.distinctBy { it.url }.take(6)
+            }.distinctBy { it.url }.take(8)
 
             return PreviewStreams(
                 audioUrl = resolvedAudio,

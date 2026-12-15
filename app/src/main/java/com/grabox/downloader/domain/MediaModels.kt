@@ -31,7 +31,8 @@ sealed interface WaveformState {
     data class Ready(
         val peaks: List<Float>,
         val isRealAudio: Boolean,
-        val hasAudio: Boolean = true
+        val hasAudio: Boolean = true,
+        val hasFullCoverage: Boolean = true
     ) : WaveformState
     data object Unavailable : WaveformState
 }
@@ -190,7 +191,10 @@ data class PreviewStreamCandidate(
     val url: String,
     val companionAudioUrl: String? = null,
     val headers: Map<String, String> = emptyMap(),
-    val isHls: Boolean = false
+    val isHls: Boolean = false,
+    val hasAudio: Boolean = true,
+    val companionAudioHeaders: Map<String, String> = headers,
+    val companionAudioIsHls: Boolean = false
 )
 
 data class CarouselClip(

@@ -170,6 +170,7 @@ data class GrabOxStrings(
     val statusQueued: String,
     val statusPreparingLocal: String,
     val statusCheckingStream: String,
+    val statusConnecting: String,
     val statusRefreshingStream: String,
     val statusDownloadStartPrefix: String,
     val statusDownloadingPrefix: String,
@@ -238,14 +239,31 @@ data class GrabOxStrings(
             raw == "Menunggu giliran antrean" || raw == "Menunggu di antrean" -> statusQueued
             raw == "Menyiapkan unduhan lokal..." -> statusPreparingLocal
             raw == "Menyegarkan tautan stream..." -> statusRefreshingStream
+            raw == "Menghubungkan..." || raw == "Menghubungkan stream..." -> statusConnecting
             raw.startsWith("Memulai unduhan dari ") ->
                 "$statusDownloadStartPrefix ${raw.removePrefix("Memulai unduhan dari ")}"
-            raw.startsWith("Mengunduh ") ->
-                "$statusDownloadingPrefix ${raw.removePrefix("Mengunduh ")}"
+            raw.startsWith("Mengunduh ") -> {
+                val translatedSuffix = raw.removePrefix("Mengunduh ")
+                    .replace(Regex("""(\d+)j\b"""), "$1h")
+                    .replace(Regex("""(\d+)d\b"""), "$1s")
+                "$statusDownloadingPrefix $translatedSuffix"
+            }
+            raw.startsWith("Memangkas & memproses audio MP3") ->
+                "Trimming & processing MP3 audio" + raw.removePrefix("Memangkas & memproses audio MP3")
+                    .replace(Regex("""(\d+)j\b"""), "$1h")
+                    .replace(Regex("""(\d+)d\b"""), "$1s")
+            raw.startsWith("Memangkas & memproses video MP4") ->
+                "Trimming & processing MP4 video" + raw.removePrefix("Memangkas & memproses video MP4")
+                    .replace(Regex("""(\d+)j\b"""), "$1h")
+                    .replace(Regex("""(\d+)d\b"""), "$1s")
             raw.startsWith("Mengonversi MP3") ->
-                statusConvertingMp3
-            raw == "Menggabungkan video MP4..." ->
-                statusMergingMp4
+                "Converting MP3" + raw.removePrefix("Mengonversi MP3")
+                    .replace(Regex("""(\d+)j\b"""), "$1h")
+                    .replace(Regex("""(\d+)d\b"""), "$1s")
+            raw.startsWith("Menggabungkan video MP4") ->
+                "Merging MP4 video" + raw.removePrefix("Menggabungkan video MP4")
+                    .replace(Regex("""(\d+)j\b"""), "$1h")
+                    .replace(Regex("""(\d+)d\b"""), "$1s")
             raw == "Mencoba jalur cadangan MP3..." ->
                 statusFallbackMp3
             raw == "Mencoba jalur cadangan video..." ->
@@ -463,6 +481,7 @@ val IndonesianStrings = GrabOxStrings(
     statusQueued = "Menunggu giliran antrean",
     statusPreparingLocal = "Menyiapkan unduhan lokal...",
     statusCheckingStream = "Memeriksa stream",
+    statusConnecting = "Menghubungkan...",
     statusRefreshingStream = "Menyegarkan tautan stream...",
     statusDownloadStartPrefix = "Memulai unduhan dari",
     statusDownloadingPrefix = "Mengunduh",
@@ -622,6 +641,7 @@ val EnglishStrings = GrabOxStrings(
     statusQueued = "Queued for download",
     statusPreparingLocal = "Preparing local download...",
     statusCheckingStream = "Checking stream",
+    statusConnecting = "Connecting...",
     statusRefreshingStream = "Refreshing stream link...",
     statusDownloadStartPrefix = "Starting download from",
     statusDownloadingPrefix = "Downloading",

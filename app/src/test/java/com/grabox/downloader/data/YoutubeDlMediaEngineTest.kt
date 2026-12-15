@@ -1,5 +1,6 @@
 package com.grabox.downloader.data
 
+import com.grabox.downloader.domain.AppLanguage
 import com.grabox.downloader.domain.MediaEditConfig
 import com.grabox.downloader.domain.MediaPreview
 import com.grabox.downloader.domain.OutputFormat
@@ -525,5 +526,50 @@ class YoutubeDlMediaEngineTest {
         assertEquals(0L, shortClip.trimStartMs)
         assertEquals(500L, shortClip.trimEndMs)
         assertEquals(MediaEditConfig.MAX_VOLUME_PERCENT, shortClip.volumePercent)
+    }
+
+    @Test
+    fun `formats compact localized eta across seconds minutes and hours`() {
+        assertEquals("", YoutubeDlMediaEngine.formatCompactEta(0L, AppLanguage.ID))
+        assertEquals("45d", YoutubeDlMediaEngine.formatCompactEta(45L, AppLanguage.ID))
+        assertEquals("45s", YoutubeDlMediaEngine.formatCompactEta(45L, AppLanguage.ENG))
+        assertEquals("2m 5d", YoutubeDlMediaEngine.formatCompactEta(125L, AppLanguage.ID))
+        assertEquals("2m 5s", YoutubeDlMediaEngine.formatCompactEta(125L, AppLanguage.ENG))
+        assertEquals("1j 5m", YoutubeDlMediaEngine.formatCompactEta(3900L, AppLanguage.ID))
+        assertEquals("1h 5m", YoutubeDlMediaEngine.formatCompactEta(3900L, AppLanguage.ENG))
+    }
+
+    @Test
+    fun `maps split mp4 download streams monotonically without resetting to zero`() {
+        val vEnd = YoutubeDlMediaEngine.mapDownloadPassProgress(OutputFormat.MP4, passIndex = 0, rawPercent = 100f)
+        val aStart = YoutubeDlMediaEngine.mapDownloadPassProgress(OutputFormat.MP4, passIndex = 1, rawPercent = 5f)
+        val aEnd = YoutubeDlMediaEngine.mapDownloadPassProgress(OutputFormat.MP4, passIndex = 1, rawPercent = 100f)
+        assertTrue("Expected pass 1 ($aStart) >= pass 0 end ($vEnd)", aStart >= vEnd)
+        assertTrue("Expected pass 1 end ($aEnd) <= 92%", aEnd in 85f..92f)
+
+        val mp3Half = YoutubeDlMediaEngine.mapDownloadPassProgress(OutputFormat.MP3, passIndex = 0, rawPercent = 50f)
+        assertEquals(45f, mp3Half, 0.01f)
+    }
+
+    @Test
+    fun `parses ffmpeg stderr out_time progress timestamps`() {
+        val line = "frame=  420 fps=60 q=-1.0 size=   10240kB time=00:01:23.45 bitrate=1001.2kbits/s speed=3.5x"
+        assertEquals(83_450L, YoutubeDlMediaEngine.parseFfmpegTimeMs(line))
+        assertNull(YoutubeDlMediaEngine.parseFfmpegTimeMs("size=123kB"))
+    }
+
+    @Test
+    fun `parses ytdlp SHA2-256SUMS entry strictly and validates zipapp signature`() {
+        val fakeHash = "a".repeat(64)
+        val sums = """
+            $fakeHash  yt-dlp
+            ${"b".repeat(64)}  yt-dlp_linux
+        """.trimIndent()
+        assertEquals(fakeHash, YoutubeDlMediaEngine.parseYtdlpSha256Sums(sums))
+        assertNull(YoutubeDlMediaEngine.parseYtdlpSha256Sums("short  yt-dlp"))
+
+        val validZipApp = "#!/usr/bin/env python3\nPK\u0003\u0004rest_of_archive".toByteArray(Charsets.US_ASCII)
+        assertTrue(YoutubeDlMediaEngine.looksLikeYtdlpZipApp(validZipApp))
+        assertFalse(YoutubeDlMediaEngine.looksLikeYtdlpZipApp("not a script".toByteArray()))
     }
 }

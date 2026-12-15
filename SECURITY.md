@@ -6,7 +6,7 @@ Only the latest stable minor release line receives security fixes and `yt-dlp` e
 
 | Version | Supported | Notes |
 | --- | --- | --- |
-| `2.1.x` (`v2.1.8`) | ✅ Yes | Active release line (APK + OTA `yt-dlp` `STABLE` channel) |
+| `2.1.x` (`v2.1.9`) | ✅ Yes | Active release line (APK + OTA `yt-dlp` `STABLE` channel) |
 | `< 2.1.0` | ❌ No | Please upgrade to the latest release |
 
 ---
@@ -21,7 +21,7 @@ GrabOx is designed to minimize attack surface on Android devices:
   - `android:usesCleartextTraffic="false"` blocks insecure cleartext HTTP traffic at the OS level.
   - Input URLs are validated and canonicalized against strict allowlists for supported public platforms (`UrlValidator`).
   - Media3 preview streaming enforces HTTPS checks (`AudioWaveformExtractor.isSafeHttpsStreamUrl`).
-  - Update metadata checks and external release links are strictly restricted to verified hosts (`api.github.com`, `github.com/michaeljaya/GrabOx/releases`, `repo1.maven.org`, `dl.google.com`).
+  - Update metadata checks and external release links are strictly restricted to verified hosts (`api.github.com`, `github.com/michaeljaya/GrabOx/releases`, `github.com/yt-dlp/yt-dlp/releases`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `repo1.maven.org`, `dl.google.com`), with SHA-256 verification on direct `yt-dlp` fallback updates.
 - **Scoped File & Process Handling**:
   - Output files are written via Android `MediaStore` (`Music/GrabOx` and `Movies/GrabOx`) and shared exclusively through a non-exported `FileProvider`.
   - Arguments passed to local `FFmpeg` / `yt-dlp` subprocesses use parameterized argument lists rather than shell interpolation, with sanitized filenames (`FilenameSanitizer`).

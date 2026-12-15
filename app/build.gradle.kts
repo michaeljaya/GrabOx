@@ -21,8 +21,8 @@ android {
         applicationId = "com.grabox.downloader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 17
-        versionName = "2.1.9"
+        versionCode = 18
+        versionName = "2.1.10"
         resourceConfigurations += listOf("in", "id", "en")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

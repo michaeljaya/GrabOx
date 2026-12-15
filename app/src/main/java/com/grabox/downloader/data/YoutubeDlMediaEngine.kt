@@ -28,6 +28,8 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -154,8 +156,8 @@ class YoutubeDlMediaEngine(
                         canonicalUrl = canonicalUrl,
                         platform = platform,
                         youtubePlayerClient = ALT_YOUTUBE_CLIENTS,
-                        retries = 2,
-                        socketTimeoutSeconds = 15
+                        retries = 1,
+                        socketTimeoutSeconds = 12
                     )
                 }.getOrElse { altErr ->
                     if (altErr is InterruptedException || altErr is CancellationException) {
@@ -188,15 +190,9 @@ class YoutubeDlMediaEngine(
                     platform = platform,
                     youtubePlayerClient = FAST_YOUTUBE_CLIENTS,
                     retries = 1,
-                    socketTimeoutSeconds = 12
+                    socketTimeoutSeconds = 10
                 )
-                val hasMuxedProgressiveVideo = fastResult.first.videoPreviewCandidates.any {
-                    it.hasAudio && it.companionAudioUrl == null && !it.isHls
-                }
-                val needsDefaultFallback = shouldRetryYoutubeWithDefaultClients(platform, fastResult.first.videoQualities) ||
-                    fastResult.first.videoPreviewUrl.isNullOrBlank() ||
-                    fastResult.first.audioPreviewUrl.isNullOrBlank() ||
-                    !hasMuxedProgressiveVideo
+                val needsDefaultFallback = needsDefaultPreviewFallback(platform, fastResult.first)
                 if (needsDefaultFallback) {
                     currentCoroutineContext().ensureActive()
                     runCatching {
@@ -232,8 +228,8 @@ class YoutubeDlMediaEngine(
         canonicalUrl = canonicalUrl,
         platform = platform,
         youtubePlayerClient = null,
-        retries = 2,
-        socketTimeoutSeconds = 16
+        retries = 1,
+        socketTimeoutSeconds = 12
     )
 
     private fun fetchAndParsePreview(
@@ -1397,22 +1393,10 @@ class YoutubeDlMediaEngine(
         runCatching {
             ensureInitialized().getOrThrow()
             sessionUpdatedComponents.clear()
-            var ytdlpUpdated = engineLock.write {
-                repairMissingNativePackagesLocked()
-                val status = runCatching {
-                    YoutubeDL.getInstance().updateYoutubeDL(
-                        appContext,
-                        YoutubeDL.UpdateChannel._STABLE
-                    )
-                }.getOrNull()
-                status == YoutubeDL.UpdateStatus.DONE
-            }
-            if (!ytdlpUpdated) {
-                ytdlpUpdated = engineLock.write {
-                    tryDirectVerifiedYtdlpUpdateLocked()
-                }
-            }
-            val (upstreamBundle, upstreamMedia3) = checkStableUpstreamComponentVersions()
+            val ytdlpUpdated = performLockSafeYtdlpUpdate(allowLibraryFallback = true)
+            val (upstreamBundle, upstreamMedia3) = runCatching {
+                checkStableUpstreamComponentVersions()
+            }.getOrDefault(null to null)
             markAutoUpdateChecked()
             val snapshot = refreshEngineStatusSnapshot(
                 upstreamBundle = upstreamBundle,
@@ -1439,85 +1423,94 @@ class YoutubeDlMediaEngine(
             val snap = refreshEngineStatusSnapshot(trackVersionChanges = true)
             return@withContext Result.success(snap.updatedComponents.isNotEmpty())
         }
-        // Let immediate user interaction (paste + Periksa) run unblocked before holding write lock
-        kotlinx.coroutines.delay(1500L)
-        val lock = engineLock.writeLock()
-        var locked = false
-        for (attempt in 0 until 3) {
-            if (lock.tryLock()) {
-                locked = true
-                break
-            }
-            kotlinx.coroutines.delay(2000L)
-        }
-        if (!locked) {
-            // Do not permanently mark attempted if another request currently holds readLock
-            return@withContext Result.success(false)
-        }
-        try {
-            autoUpdateAttempted.set(true)
-            runCatching {
-                ensureInitialized().getOrThrow()
-                repairMissingNativePackagesLocked()
-                val status = runCatching {
-                    YoutubeDL.getInstance().updateYoutubeDL(
-                        appContext,
-                        YoutubeDL.UpdateChannel._STABLE
-                    )
-                }.getOrNull()
-                var otaUpdated = status == YoutubeDL.UpdateStatus.DONE
-                if (!otaUpdated) {
-                    otaUpdated = tryDirectVerifiedYtdlpUpdateLocked()
-                }
-                val (upstreamBundle, upstreamMedia3) = runCatching {
-                    checkStableUpstreamComponentVersions()
-                }.getOrDefault(null to null)
-                markAutoUpdateChecked()
-                val snap = refreshEngineStatusSnapshot(
-                    upstreamBundle = upstreamBundle,
-                    upstreamMedia3 = upstreamMedia3,
-                    ytdlpOtaUpdated = otaUpdated,
-                    trackVersionChanges = true
-                )
-                otaUpdated || snap.updatedComponents.isNotEmpty()
-            }
-        } finally {
-            lock.unlock()
+        autoUpdateAttempted.set(true)
+        runCatching {
+            ensureInitialized().getOrThrow()
+            // Perform remote version checks and binary downloads outside engineLock so Periksa never blocks on writeLock
+            val ytdlpUpdated = performLockSafeYtdlpUpdate(allowLibraryFallback = false)
+            val (upstreamBundle, upstreamMedia3) = runCatching {
+                checkStableUpstreamComponentVersions()
+            }.getOrDefault(null to null)
+            markAutoUpdateChecked()
+            val snap = refreshEngineStatusSnapshot(
+                upstreamBundle = upstreamBundle,
+                upstreamMedia3 = upstreamMedia3,
+                ytdlpOtaUpdated = ytdlpUpdated,
+                trackVersionChanges = true
+            )
+            ytdlpUpdated || snap.updatedComponents.isNotEmpty()
         }
     }
 
-    private fun tryDirectVerifiedYtdlpUpdateLocked(): Boolean {
+    private class PreparedYtdlpBinary(
+        val tag: String,
+        val bytes: ByteArray
+    )
+
+    private fun performLockSafeYtdlpUpdate(allowLibraryFallback: Boolean): Boolean {
         val currentVersion = getExtractorVersion()
-        val latestTag = fetchLatestYtdlpTagFromRedirect() ?: return false
-        if (currentVersion != null && !AppReleaseChecker.isVersionNewer(latestTag, currentVersion)) {
+        val latestTag = fetchLatestYtdlpTagFromRedirect()
+        if (latestTag != null && currentVersion != null && !AppReleaseChecker.isVersionNewer(latestTag, currentVersion)) {
             return false
         }
+        if (latestTag != null) {
+            val prepared = downloadVerifiedYtdlpBinary(latestTag)
+            if (prepared != null) {
+                return engineLock.write {
+                    repairMissingNativePackagesLocked()
+                    installPreparedYtdlpBinaryLocked(prepared)
+                }
+            }
+        }
+        if (!allowLibraryFallback) {
+            return false
+        }
+        return engineLock.write {
+            repairMissingNativePackagesLocked()
+            val status = runCatching {
+                YoutubeDL.getInstance().updateYoutubeDL(
+                    appContext,
+                    YoutubeDL.UpdateChannel._STABLE
+                )
+            }.getOrNull()
+            status == YoutubeDL.UpdateStatus.DONE
+        }
+    }
+
+    private fun downloadVerifiedYtdlpBinary(latestTag: String): PreparedYtdlpBinary? {
         val baseDownloadUrl = "https://github.com/yt-dlp/yt-dlp/releases/download/$latestTag"
         val sumsBytes = downloadAllowedGitHubReleaseBytes(
             initialUrl = "$baseDownloadUrl/SHA2-256SUMS",
             maxBytes = 256 * 1024L
-        ) ?: return false
-        val expectedSha = parseYtdlpSha256Sums(String(sumsBytes, Charsets.UTF_8)) ?: return false
+        ) ?: return null
+        val expectedSha = parseYtdlpSha256Sums(String(sumsBytes, Charsets.UTF_8)) ?: return null
+        val binBytes = downloadAllowedGitHubReleaseBytes(
+            initialUrl = "$baseDownloadUrl/yt-dlp",
+            maxBytes = MAX_YTDLP_BINARY_BYTES
+        ) ?: return null
+        if (binBytes.size < 1_000_000 || !looksLikeYtdlpZipApp(binBytes)) {
+            return null
+        }
+        val actualSha = MessageDigest.getInstance("SHA-256")
+            .digest(binBytes)
+            .joinToString("") { "%02x".format(it) }
+        if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+            android.util.Log.w("GrabOxEngine", "Direct yt-dlp SHA-256 mismatch for $latestTag")
+            return null
+        }
+        return PreparedYtdlpBinary(tag = latestTag, bytes = binBytes)
+    }
 
+    private fun installPreparedYtdlpBinaryLocked(prepared: PreparedYtdlpBinary): Boolean {
+        val currentVersion = getExtractorVersion()
+        if (currentVersion != null && !AppReleaseChecker.isVersionNewer(prepared.tag, currentVersion)) {
+            return false
+        }
         val ytdlpDir = File(appContext.noBackupFilesDir, "youtubedl-android/yt-dlp").apply { mkdirs() }
         val targetFile = File(ytdlpDir, "yt-dlp")
         val tempFile = File(ytdlpDir, "yt-dlp.tmp.${System.currentTimeMillis()}")
         return try {
-            val binBytes = downloadAllowedGitHubReleaseBytes(
-                initialUrl = "$baseDownloadUrl/yt-dlp",
-                maxBytes = MAX_YTDLP_BINARY_BYTES
-            ) ?: return false
-            if (binBytes.size < 1_000_000 || !looksLikeYtdlpZipApp(binBytes)) {
-                return false
-            }
-            val actualSha = MessageDigest.getInstance("SHA-256")
-                .digest(binBytes)
-                .joinToString("") { "%02x".format(it) }
-            if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                android.util.Log.w("GrabOxEngine", "Direct yt-dlp SHA-256 mismatch for $latestTag")
-                return false
-            }
-            tempFile.writeBytes(binBytes)
+            tempFile.writeBytes(prepared.bytes)
             tempFile.setExecutable(true, false)
             if (targetFile.exists() && !targetFile.delete()) {
                 tempFile.delete()
@@ -1540,8 +1533,8 @@ class YoutubeDlMediaEngine(
         return try {
             conn = (URL(YTDLP_RELEASES_LATEST_URL).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
-                connectTimeout = 8_000
-                readTimeout = 8_000
+                connectTimeout = 5_000
+                readTimeout = 5_000
                 setRequestProperty("User-Agent", "GrabOx-Android")
             }
             val code = conn.responseCode
@@ -1652,10 +1645,13 @@ class YoutubeDlMediaEngine(
         repairMissingYtdlpLocked()
     }
 
-    private fun checkStableUpstreamComponentVersions(): Pair<String?, String?> {
-        val ffLatest = AppReleaseChecker.fetchLatestStableMavenVersion(MAVEN_FFMPEG_METADATA_URL)
-        val libLatest = AppReleaseChecker.fetchLatestStableMavenVersion(MAVEN_LIBRARY_METADATA_URL)
-        val media3Latest = AppReleaseChecker.fetchLatestStableMavenVersion(MAVEN_MEDIA3_METADATA_URL)
+    private suspend fun checkStableUpstreamComponentVersions(): Pair<String?, String?> = coroutineScope {
+        val ffDef = async(Dispatchers.IO) { AppReleaseChecker.fetchLatestStableMavenVersion(MAVEN_FFMPEG_METADATA_URL) }
+        val libDef = async(Dispatchers.IO) { AppReleaseChecker.fetchLatestStableMavenVersion(MAVEN_LIBRARY_METADATA_URL) }
+        val media3Def = async(Dispatchers.IO) { AppReleaseChecker.fetchLatestStableMavenVersion(MAVEN_MEDIA3_METADATA_URL) }
+        val ffLatest = runCatching { ffDef.await() }.getOrNull()
+        val libLatest = runCatching { libDef.await() }.getOrNull()
+        val media3Latest = runCatching { media3Def.await() }.getOrNull()
         val bundleCandidates = listOfNotNull(ffLatest, libLatest)
         var bestBundle: String? = bundleCandidates.firstOrNull()
         for (c in bundleCandidates.drop(1)) {
@@ -1663,7 +1659,7 @@ class YoutubeDlMediaEngine(
                 bestBundle = c
             }
         }
-        return bestBundle to media3Latest
+        bestBundle to media3Latest
     }
 
     private fun refreshEngineStatusSnapshot(
@@ -1990,8 +1986,8 @@ class YoutubeDlMediaEngine(
                 val conn = (URL(current).openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = false
                     requestMethod = "HEAD"
-                    connectTimeout = 7_000
-                    readTimeout = 7_000
+                    connectTimeout = 4_000
+                    readTimeout = 4_000
                     setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36")
                 }
                 try {
@@ -2543,6 +2539,17 @@ class YoutubeDlMediaEngine(
             if (platform != PlatformSource.YOUTUBE) return false
             val maxHeight = qualities.maxOfOrNull { it.height } ?: 0
             return maxHeight <= MIN_EXPECTED_YOUTUBE_HD_HEIGHT
+        }
+
+        internal fun needsDefaultPreviewFallback(
+            platform: PlatformSource,
+            preview: MediaPreview
+        ): Boolean {
+            if (platform != PlatformSource.YOUTUBE) return false
+            return shouldRetryYoutubeWithDefaultClients(platform, preview.videoQualities) ||
+                preview.videoPreviewUrl.isNullOrBlank() ||
+                preview.audioPreviewUrl.isNullOrBlank() ||
+                preview.videoPreviewCandidates.none { it.hasAudio }
         }
 
         internal fun parseYtdlpSha256Sums(sumsText: String): String? {

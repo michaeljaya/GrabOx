@@ -1085,12 +1085,15 @@ class GrabOxViewModel(
     }
 
     private fun launchJobWorker(job: DownloadJob) {
-        val coroutine = viewModelScope.launch {
-            val currentJob = currentCoroutineContext()[Job]
+        var workerJob: Job? = null
+        workerJob = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val currentJob = workerJob
+            fun isCurrentWorker(): Boolean = currentJob == null || activeCoroutines[job.id] === currentJob
             downloadSemaphore.withPermit {
                 val appContext = getApplication<Application>()
                 val attemptWorkDir = File(appContext.cacheDir, "grabox_work/${job.id}_${System.nanoTime()}").apply { mkdirs() }
                 try {
+                    if (!isCurrentWorker()) return@withPermit
                     val initStr = grabOxStringsFor(_uiState.value.language)
                     updateJob(job.id) {
                         it.copy(
@@ -1111,6 +1114,7 @@ class GrabOxViewModel(
                         job = job,
                         workDir = attemptWorkDir
                     ) { pct, stage, detail ->
+                        if (!isCurrentWorker()) return@executeDownload
                         updateJob(job.id) {
                             it.copy(
                                 status = stage,
@@ -1165,6 +1169,7 @@ class GrabOxViewModel(
                         )
                     }
 
+                    if (!isCurrentWorker()) return@withPermit
                     val doneStr = grabOxStringsFor(_uiState.value.language)
                     updateJob(job.id) {
                         it.copy(
@@ -1178,26 +1183,30 @@ class GrabOxViewModel(
                         )
                     }
                 } catch (e: CancellationException) {
-                    val cancelStr = grabOxStringsFor(_uiState.value.language)
-                    updateJob(job.id) {
-                        it.copy(
-                            status = JobStatus.CANCELLED,
-                            statusDetail = cancelStr.cancelledLabel,
-                            completedAtMillis = System.currentTimeMillis()
-                        )
+                    if (isCurrentWorker()) {
+                        val cancelStr = grabOxStringsFor(_uiState.value.language)
+                        updateJob(job.id) {
+                            it.copy(
+                                status = JobStatus.CANCELLED,
+                                statusDetail = cancelStr.cancelledLabel,
+                                completedAtMillis = System.currentTimeMillis()
+                            )
+                        }
                     }
                 } catch (e: Throwable) {
                     android.util.Log.w("GrabOxEngine", "Download failed [${e::class.simpleName}]: ${e.message}")
-                    val failLang = _uiState.value.language
-                    val mapped = ErrorMapper.mapExtractorException(e.message, isDuringDownload = true, language = failLang)
-                    updateJob(job.id) {
-                        it.copy(
-                            status = JobStatus.FAILED,
-                            statusDetail = mapped.userMessage,
-                            errorCode = mapped.code,
-                            errorMessage = mapped.userMessage,
-                            completedAtMillis = System.currentTimeMillis()
-                        )
+                    if (isCurrentWorker()) {
+                        val failLang = _uiState.value.language
+                        val mapped = ErrorMapper.mapExtractorException(e.message, isDuringDownload = true, language = failLang)
+                        updateJob(job.id) {
+                            it.copy(
+                                status = JobStatus.FAILED,
+                                statusDetail = mapped.userMessage,
+                                errorCode = mapped.code,
+                                errorMessage = mapped.userMessage,
+                                completedAtMillis = System.currentTimeMillis()
+                            )
+                        }
                     }
                 } finally {
                     if (currentJob != null) {
@@ -1211,7 +1220,8 @@ class GrabOxViewModel(
                 }
             }
         }
-        activeCoroutines[job.id] = coroutine
+        activeCoroutines[job.id] = workerJob
+        workerJob.start()
     }
 
     override fun onCleared() {

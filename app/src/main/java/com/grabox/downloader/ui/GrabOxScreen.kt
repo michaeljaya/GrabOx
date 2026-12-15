@@ -2185,6 +2185,9 @@ private fun ReadyPreviewCard(
                                 activeThumbnailModel = activeThumbnailModel,
                                 hasCustomThumbnail = hasCustomThumbnail,
                                 onSelectTargetFormat = { format ->
+                                    if (format != activeEditTarget) {
+                                        previewController.pause()
+                                    }
                                     onSelectEditTargetFormat(format)
                                     onRequestScrollToEditControls()
                                 },

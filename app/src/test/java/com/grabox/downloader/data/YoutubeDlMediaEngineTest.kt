@@ -7,6 +7,7 @@ import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.PlatformSource
 import com.grabox.downloader.domain.PreviewStreamCandidate
 import com.grabox.downloader.domain.VideoQualityOption
+import com.grabox.downloader.ui.GrabOxPreviewController
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -695,5 +696,74 @@ class YoutubeDlMediaEngineTest {
         )
         assertEquals("https://rr1.googlevideo.com/mux_single_18", singleLangStreams.videoUrl)
         assertNull(singleLangStreams.companionAudioUrl)
+    }
+
+    @Test
+    fun `skips slow default fallback when fast client already supplies split hd video and audio`() {
+        val fastSplitReady = previewWithQualities(720, 480, 360).copy(
+            audioPreviewUrl = "https://rr1.googlevideo.com/140",
+            videoPreviewUrl = "https://rr1.googlevideo.com/136",
+            companionAudioUrl = "https://rr1.googlevideo.com/140",
+            videoPreviewCandidates = listOf(
+                PreviewStreamCandidate(
+                    url = "https://rr1.googlevideo.com/136",
+                    companionAudioUrl = "https://rr1.googlevideo.com/140",
+                    isHls = false,
+                    hasAudio = true,
+                    isOriginalAudioPreferred = true
+                )
+            )
+        )
+        assertFalse(
+            YoutubeDlMediaEngine.needsDefaultPreviewFallback(PlatformSource.YOUTUBE, fastSplitReady)
+        )
+
+        val missingAudio = fastSplitReady.copy(
+            videoPreviewCandidates = listOf(
+                PreviewStreamCandidate(
+                    url = "https://rr1.googlevideo.com/136",
+                    companionAudioUrl = null,
+                    isHls = false,
+                    hasAudio = false
+                )
+            )
+        )
+        assertTrue(
+            YoutubeDlMediaEngine.needsDefaultPreviewFallback(PlatformSource.YOUTUBE, missingAudio)
+        )
+        assertFalse(
+            YoutubeDlMediaEngine.needsDefaultPreviewFallback(PlatformSource.INSTAGRAM, missingAudio)
+        )
+    }
+
+    @Test
+    fun `switching between edit mp3 and edit mp4 never auto plays previous playback state`() {
+        assertFalse(
+            GrabOxPreviewController.resolveAutoPlayOnBind(
+                autoPlayOnSwitch = false,
+                previousSessionKey = "https://youtu.be/abc|0|MP3",
+                nextSessionKey = "https://youtu.be/abc|0|MP4",
+                wasTryingToPlay = true,
+                isErrorRecovery = false
+            )
+        )
+        assertFalse(
+            GrabOxPreviewController.resolveAutoPlayOnBind(
+                autoPlayOnSwitch = false,
+                previousSessionKey = "https://youtu.be/abc|0|MP4",
+                nextSessionKey = "https://youtu.be/abc|0|MP3",
+                wasTryingToPlay = true,
+                isErrorRecovery = true
+            )
+        )
+        assertTrue(
+            GrabOxPreviewController.resolveAutoPlayOnBind(
+                autoPlayOnSwitch = false,
+                previousSessionKey = "https://youtu.be/abc|0|MP4",
+                nextSessionKey = "https://youtu.be/abc|0|MP4",
+                wasTryingToPlay = true,
+                isErrorRecovery = true
+            )
+        )
     }
 }

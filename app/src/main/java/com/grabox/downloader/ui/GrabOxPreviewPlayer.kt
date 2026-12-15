@@ -208,6 +208,7 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
                 isPlaying = false
                 isInitialPreparing = false
                 player.pause()
+                abandonAudioFocus()
             }
         }
 
@@ -295,10 +296,13 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
 
         val safeCandidates = candidates.filter { AudioWaveformExtractor.isSafeHttpsStreamUrl(it.url) }
         if (safeCandidates.isEmpty()) {
+            pause()
             loadedStreamKey = null
             activeCandidates = emptyList()
+            player.playWhenReady = false
             player.stop()
             player.clearMediaItems()
+            isBuffering = false
             isInitialPreparing = false
             errorKind = PreviewErrorKind.UNSAFE_URL
             return
@@ -311,9 +315,29 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
         val key = "${mode.name}|$candidatesKey"
         if (loadedStreamKey == key && errorKind == null) return
 
-        val resumeAutoPlay = autoPlayOnSwitch || isPlaying || player.playWhenReady
+        val nextSessionKey = "$sessionKey|${mode.name}"
+        val prevBaseSessionKey = loadedSessionKey?.substringBeforeLast('|')
+        if (prevBaseSessionKey != null && prevBaseSessionKey != sessionKey) {
+            durationMs = 0L
+            currentPositionMs = 0L
+            autoRefreshRequestedForSession = null
+        }
+
+        val resumeAutoPlay = resolveAutoPlayOnBind(
+            autoPlayOnSwitch = autoPlayOnSwitch,
+            previousSessionKey = loadedSessionKey,
+            nextSessionKey = nextSessionKey,
+            wasTryingToPlay = isPlaying || player.playWhenReady,
+            isErrorRecovery = errorKind != null
+        )
+        if (!resumeAutoPlay) {
+            // Stop previous mode/session playback synchronously so switching Edit MP3 -> Edit MP4 never auto-plays
+            pause()
+            player.playWhenReady = false
+        }
+
         loadedStreamKey = key
-        loadedSessionKey = "$sessionKey|${mode.name}"
+        loadedSessionKey = nextSessionKey
         activeCandidates = safeCandidates
         activeCandidateIndex = 0
         activeMode = mode
@@ -470,9 +494,12 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
             pause()
         } else {
             val pos = player.currentPosition.coerceAtLeast(0L)
-            if (trimEndMs > trimStartMs && (pos < trimStartMs || pos >= trimEndMs - 150L)) {
-                player.seekTo(trimStartMs)
-                currentPositionMs = trimStartMs
+            val safeStart = trimStartMs.coerceAtLeast(0L)
+            val atEnded = player.playbackState == Player.STATE_ENDED
+            val outsideTrim = pos < safeStart || (trimEndMs > safeStart && pos >= trimEndMs - 150L)
+            if (atEnded || outsideTrim) {
+                player.seekTo(safeStart)
+                currentPositionMs = safeStart
             }
             requestAudioFocus()
             player.play()
@@ -488,6 +515,7 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
     }
 
     fun pause() {
+        player.playWhenReady = false
         player.pause()
         isPlaying = false
         abandonAudioFocus()
@@ -676,6 +704,21 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
         player.removeListener(playerListener)
         player.release()
     }
+
+    companion object {
+        internal fun resolveAutoPlayOnBind(
+            autoPlayOnSwitch: Boolean,
+            previousSessionKey: String?,
+            nextSessionKey: String,
+            wasTryingToPlay: Boolean,
+            isErrorRecovery: Boolean
+        ): Boolean {
+            if (previousSessionKey != null && previousSessionKey != nextSessionKey) {
+                return false
+            }
+            return autoPlayOnSwitch || (isErrorRecovery && wasTryingToPlay)
+        }
+    }
 }
 
 @Composable
@@ -768,6 +811,12 @@ fun EditMediaPlayerSurface(
         fullscreenPlayerView?.player = null
         controller.markAwaitingVideoFrame()
         isFullscreen = false
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            fullscreenPlayerView?.player = null
+        }
     }
 
     LaunchedEffect(mode, controller.hasError) {

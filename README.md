@@ -92,43 +92,49 @@ GrabOx interface workflow across **Light Theme** and **Dark Theme** (ordered fro
 
 | Light Theme | Dark Theme |
 | :---: | :---: |
-| <img src="ScreenshotApp/Screenshot_20261209_154846_GrabOx.jpg" width="250" alt="Splash Screen Light Theme" /> | <img src="ScreenshotApp/Screenshot_20261209_155550_GrabOx.jpg" width="250" alt="Splash Screen Dark Theme" /> |
+| <img src="ScreenshotApp/01_splash_screen_light.jpg" width="250" alt="Splash Screen Light Theme" /> | <img src="ScreenshotApp/01_splash_screen_dark.jpg" width="250" alt="Splash Screen Dark Theme" /> |
 
 ### 2. Home Screen (Link Input & Download History)
 
 | Light Theme | Dark Theme |
 | :---: | :---: |
-| <img src="ScreenshotApp/Screenshot_20261209_154859_GrabOx.jpg" width="250" alt="Home Screen Light Theme" /> | <img src="ScreenshotApp/Screenshot_20261209_155543_GrabOx.jpg" width="250" alt="Home Screen Dark Theme" /> |
+| <img src="ScreenshotApp/02_home_screen_light.jpg" width="250" alt="Home Screen Light Theme" /> | <img src="ScreenshotApp/02_home_screen_dark.jpg" width="250" alt="Home Screen Dark Theme" /> |
 
 ### 3. Preview & Audio MP3 Download Options
 
 | Light Theme | Dark Theme |
 | :---: | :---: |
-| <img src="ScreenshotApp/Screenshot_20261209_154934_GrabOx.jpg" width="250" alt="Audio MP3 Options Light Theme" /> | <img src="ScreenshotApp/Screenshot_20261209_155058_GrabOx.jpg" width="250" alt="Audio MP3 Options Dark Theme" /> |
+| <img src="ScreenshotApp/03_audio_mp3_options_light.jpg" width="250" alt="Audio MP3 Options Light Theme" /> | <img src="ScreenshotApp/03_audio_mp3_options_dark.jpg" width="250" alt="Audio MP3 Options Dark Theme" /> |
 
 ### 4. Preview & Video MP4 Download Options
 
 | Light Theme | Dark Theme |
 | :---: | :---: |
-| <img src="ScreenshotApp/Screenshot_20261209_154938_GrabOx.jpg" width="250" alt="Video MP4 Options Light Theme" /> | <img src="ScreenshotApp/Screenshot_20261209_155101_GrabOx.jpg" width="250" alt="Video MP4 Options Dark Theme" /> |
+| <img src="ScreenshotApp/04_video_mp4_options_light.jpg" width="250" alt="Video MP4 Options Light Theme" /> | <img src="ScreenshotApp/04_video_mp4_options_dark.jpg" width="250" alt="Video MP4 Options Dark Theme" /> |
 
-### 5. Media3 Player Preview (`Edit MP3` & `Edit MP4`)
-
-| MP3 Audio Preview (Dark Theme) | MP4 Video Preview (Dark Theme) |
-| :---: | :---: |
-| <img src="ScreenshotApp/Screenshot_20261209_155709_GrabOx.jpg" width="250" alt="MP3 Audio Player Preview Dark Theme" /> | <img src="ScreenshotApp/Screenshot_20261209_155727_GrabOx.jpg" width="250" alt="MP4 Video Player Preview Dark Theme" /> |
-
-### 6. MP3 Edit Studio (Waveform Trim, Fade, Volume & Cover)
+### 5. Media3 Player Preview (`Edit MP3`)
 
 | Light Theme | Dark Theme |
 | :---: | :---: |
-| <img src="ScreenshotApp/Screenshot_20261209_155003_GrabOx.jpg" width="250" alt="Edit MP3 Light Theme" /> | <img src="ScreenshotApp/Screenshot_20261209_155117_GrabOx.jpg" width="250" alt="Edit MP3 Dark Theme" /> |
+| <img src="ScreenshotApp/05_preview_audio_mp3_player_light.jpg" width="250" alt="MP3 Audio Player Preview Light Theme" /> | <img src="ScreenshotApp/05_preview_audio_mp3_player_dark.jpg" width="250" alt="MP3 Audio Player Preview Dark Theme" /> |
 
-### 7. MP4 Edit Studio (Video Timeline Trim, Fade, Volume, Cover & Done)
+### 6. Media3 Player Preview (`Edit MP4`)
 
 | Light Theme | Dark Theme |
 | :---: | :---: |
-| <img src="ScreenshotApp/Screenshot_20261209_155006_GrabOx.jpg" width="250" alt="Edit MP4 Light Theme" /> | <img src="ScreenshotApp/Screenshot_20261209_155119_GrabOx.jpg" width="250" alt="Edit MP4 Dark Theme" /> |
+| <img src="ScreenshotApp/06_preview_video_mp4_player_light.jpg" width="250" alt="MP4 Video Player Preview Light Theme" /> | <img src="ScreenshotApp/06_preview_video_mp4_player_dark.jpg" width="250" alt="MP4 Video Player Preview Dark Theme" /> |
+
+### 7. MP3 Edit Studio (Waveform Trim, Fade, Volume & Cover)
+
+| Light Theme | Dark Theme |
+| :---: | :---: |
+| <img src="ScreenshotApp/07_edit_mp3_studio_light.jpg" width="250" alt="Edit MP3 Studio Light Theme" /> | <img src="ScreenshotApp/07_edit_mp3_studio_dark.jpg" width="250" alt="Edit MP3 Studio Dark Theme" /> |
+
+### 8. MP4 Edit Studio (Timeline Trim, Fade, Volume, Cover & Done)
+
+| Light Theme | Dark Theme |
+| :---: | :---: |
+| <img src="ScreenshotApp/08_edit_mp4_studio_light.jpg" width="250" alt="Edit MP4 Studio Light Theme" /> | <img src="ScreenshotApp/08_edit_mp4_studio_dark.jpg" width="250" alt="Edit MP4 Studio Dark Theme" /> |
 
 ---
 

@@ -437,15 +437,21 @@ class GrabOxViewModel(
         val audioUrl = activeClip?.audioPreviewUrl ?: ready.preview.audioPreviewUrl
         val companionAudioUrl = activeClip?.companionAudioUrl ?: ready.preview.companionAudioUrl
         val videoUrl = activeClip?.videoPreviewUrl ?: ready.preview.videoPreviewUrl
-        val fallbackCandidates = (
+        val rawAudioCandidates = (
             (activeClip?.audioPreviewCandidates ?: emptyList()) +
-                ready.preview.audioPreviewCandidates +
-                (activeClip?.videoPreviewCandidates ?: emptyList()) +
+                ready.preview.audioPreviewCandidates
+            ).filter { it.url.isNotBlank() && !it.isHls && it.hasAudio }
+        val rawVideoCandidates = (
+            (activeClip?.videoPreviewCandidates ?: emptyList()) +
                 ready.preview.videoPreviewCandidates
+            ).filter { it.url.isNotBlank() && !it.isHls && it.hasAudio }
+        val fallbackCandidates = (
+            rawAudioCandidates.filter { it.isOriginalAudioPreferred } +
+                rawVideoCandidates.filter { it.isOriginalAudioPreferred && it.companionAudioUrl == null } +
+                rawAudioCandidates.filter { !it.isOriginalAudioPreferred }
             )
-            .filter { it.url.isNotBlank() && !it.isHls }
         val orderedAttempts = buildList {
-            listOfNotNull(companionAudioUrl, audioUrl, videoUrl)
+            listOfNotNull(companionAudioUrl, audioUrl, videoUrl.takeIf { companionAudioUrl.isNullOrBlank() })
                 .filter { it.isNotBlank() }
                 .forEach { u ->
                     add(u to (activeClip?.previewHeaders?.takeIf { it.isNotEmpty() } ?: ready.preview.previewHeaders))
@@ -508,7 +514,10 @@ class GrabOxViewModel(
                     "Attempt #$idx urlHost=${runCatching { java.net.URI(attemptUrl).host }.getOrNull()} state=$candidateState"
                 )
                 if (candidateState is WaveformState.Ready) {
-                    if (candidateState.hasFullCoverage || !candidateState.hasAudio) {
+                    if (!candidateState.hasAudio) {
+                        continue
+                    }
+                    if (candidateState.hasFullCoverage) {
                         extracted = candidateState
                         break
                     }

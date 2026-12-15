@@ -194,7 +194,8 @@ data class PreviewStreamCandidate(
     val isHls: Boolean = false,
     val hasAudio: Boolean = true,
     val companionAudioHeaders: Map<String, String> = headers,
-    val companionAudioIsHls: Boolean = false
+    val companionAudioIsHls: Boolean = false,
+    val isOriginalAudioPreferred: Boolean = true
 )
 
 data class CarouselClip(

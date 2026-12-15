@@ -5,6 +5,7 @@ import com.grabox.downloader.domain.MediaEditConfig
 import com.grabox.downloader.domain.MediaPreview
 import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.PlatformSource
+import com.grabox.downloader.domain.PreviewStreamCandidate
 import com.grabox.downloader.domain.VideoQualityOption
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -571,5 +572,128 @@ class YoutubeDlMediaEngineTest {
         val validZipApp = "#!/usr/bin/env python3\nPK\u0003\u0004rest_of_archive".toByteArray(Charsets.US_ASCII)
         assertTrue(YoutubeDlMediaEngine.looksLikeYtdlpZipApp(validZipApp))
         assertFalse(YoutubeDlMediaEngine.looksLikeYtdlpZipApp("not a script".toByteArray()))
+    }
+
+    @Test
+    fun `prefers youtube original language audio over ai dubbed and ambiguous muxed streams in preview`() {
+        val candidates = listOf(
+            // AI-dubbed English track listed FIRST with higher default ordering
+            YoutubeDlMediaEngine.RawPreviewCandidate(
+                url = "https://rr1.googlevideo.com/dub_en_140_0",
+                formatId = "140-0",
+                ext = "m4a",
+                vcodec = "none",
+                acodec = "mp4a.40.2",
+                height = 0,
+                abr = 129.0,
+                language = "en-us",
+                formatNote = "english (us), medium",
+                languagePreference = -1
+            ),
+            // Original Indonesian voice track
+            YoutubeDlMediaEngine.RawPreviewCandidate(
+                url = "https://rr1.googlevideo.com/orig_id_140_1",
+                formatId = "140-1",
+                ext = "m4a",
+                vcodec = "none",
+                acodec = "mp4a.40.2",
+                height = 0,
+                abr = 129.0,
+                language = "id",
+                formatNote = "indonesian original (default), medium",
+                languagePreference = 10
+            ),
+            // Split H.264 720p video
+            YoutubeDlMediaEngine.RawPreviewCandidate(
+                url = "https://rr1.googlevideo.com/vid_720_136",
+                formatId = "136",
+                ext = "mp4",
+                vcodec = "avc1.4D401F",
+                acodec = "none",
+                height = 720
+            ),
+            // Ambiguous muxed 360p (no original tag)
+            YoutubeDlMediaEngine.RawPreviewCandidate(
+                url = "https://rr1.googlevideo.com/mux_18",
+                formatId = "18",
+                ext = "mp4",
+                vcodec = "avc1.42001E",
+                acodec = "mp4a.40.2",
+                height = 360,
+                languagePreference = -1
+            )
+        )
+
+        val streams = YoutubeDlMediaEngine.extractPreviewStreamsFromCandidates(
+            candidates = candidates,
+            platform = PlatformSource.YOUTUBE,
+            declaredVideoLangBase = "id"
+        )
+        assertEquals("https://rr1.googlevideo.com/orig_id_140_1", streams.audioUrl)
+        assertTrue(streams.audioCandidates.none { it.url.contains("dub_en") })
+
+        assertEquals("https://rr1.googlevideo.com/vid_720_136", streams.videoUrl)
+        assertEquals("https://rr1.googlevideo.com/orig_id_140_1", streams.companionAudioUrl)
+        assertEquals("https://rr1.googlevideo.com/orig_id_140_1", streams.videoCandidates.first().companionAudioUrl)
+        assertTrue(streams.videoCandidates.first().isOriginalAudioPreferred)
+
+        // Ensure mergeBackupPreviewStreams also preserves original split stream over unverified muxed fallback
+        val primaryPreview = previewWithQualities(720).copy(
+            audioPreviewUrl = streams.audioUrl,
+            videoPreviewUrl = streams.videoUrl,
+            companionAudioUrl = streams.companionAudioUrl,
+            audioPreviewCandidates = streams.audioCandidates,
+            videoPreviewCandidates = streams.videoCandidates
+        )
+        val backupWithUnverifiedMuxed = primaryPreview.copy(
+            videoPreviewCandidates = listOf(
+                PreviewStreamCandidate(
+                    url = "https://rr2.googlevideo.com/backup_mux_18",
+                    isHls = false,
+                    hasAudio = true,
+                    isOriginalAudioPreferred = false
+                )
+            )
+        )
+        val merged = YoutubeDlMediaEngine.mergeBackupPreviewStreams(
+            chosen = primaryPreview to "p",
+            backup = backupWithUnverifiedMuxed to "b"
+        ).first
+        assertEquals("https://rr1.googlevideo.com/orig_id_140_1", merged.companionAudioUrl)
+
+        // Single-language videos without dubbing keep fast progressive muxed stream first
+        val singleLangStreams = YoutubeDlMediaEngine.extractPreviewStreamsFromCandidates(
+            candidates = listOf(
+                YoutubeDlMediaEngine.RawPreviewCandidate(
+                    url = "https://rr1.googlevideo.com/mux_single_18",
+                    formatId = "18",
+                    ext = "mp4",
+                    vcodec = "avc1.42001E",
+                    acodec = "mp4a.40.2",
+                    height = 360
+                ),
+                YoutubeDlMediaEngine.RawPreviewCandidate(
+                    url = "https://rr1.googlevideo.com/single_140",
+                    formatId = "140",
+                    ext = "m4a",
+                    vcodec = "none",
+                    acodec = "mp4a.40.2",
+                    height = 0,
+                    abr = 129.0
+                ),
+                YoutubeDlMediaEngine.RawPreviewCandidate(
+                    url = "https://rr1.googlevideo.com/single_136",
+                    formatId = "136",
+                    ext = "mp4",
+                    vcodec = "avc1.4D401F",
+                    acodec = "none",
+                    height = 720
+                )
+            ),
+            platform = PlatformSource.YOUTUBE,
+            declaredVideoLangBase = "en"
+        )
+        assertEquals("https://rr1.googlevideo.com/mux_single_18", singleLangStreams.videoUrl)
+        assertNull(singleLangStreams.companionAudioUrl)
     }
 }

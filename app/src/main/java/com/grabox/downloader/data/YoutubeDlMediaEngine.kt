@@ -790,6 +790,23 @@ class YoutubeDlMediaEngine(
         val approxBytes: Long? = null
     )
 
+    internal data class RawPreviewCandidate(
+        val url: String,
+        val formatId: String,
+        val ext: String,
+        val vcodec: String,
+        val acodec: String,
+        val height: Int,
+        val abr: Double = 0.0,
+        val tbr: Double = 0.0,
+        val isProgressive: Boolean = true,
+        val isHls: Boolean = false,
+        val language: String = "",
+        val formatNote: String = "",
+        val languagePreference: Int = Int.MIN_VALUE,
+        val headers: Map<String, String> = emptyMap()
+    )
+
     private fun stageCustomThumbnailFile(
         uriString: String?,
         ffmpegBin: File,
@@ -2577,7 +2594,7 @@ class YoutubeDlMediaEngine(
             }
         }
 
-        private fun mergeBackupPreviewStreams(
+        internal fun mergeBackupPreviewStreams(
             chosen: Pair<MediaPreview, String>,
             backup: Pair<MediaPreview, String>
         ): Pair<MediaPreview, String> {
@@ -2587,15 +2604,21 @@ class YoutubeDlMediaEngine(
                 .distinctBy { it.url to it.companionAudioUrl }
             val audibleVideos = combinedVideos.filter { it.hasAudio }
             val silentVideos = combinedVideos.filter { !it.hasAudio }
-            val orderedAudible = audibleVideos.filter { it.companionAudioUrl == null && !it.isHls } +
-                audibleVideos.filter { it.companionAudioUrl != null || it.isHls }
-            val mergedVideos = (orderedAudible.ifEmpty { silentVideos }).take(8)
-            val mergedAudios = (primary.audioPreviewCandidates + extra.audioPreviewCandidates)
+            val originalAudible = audibleVideos.filter { it.isOriginalAudioPreferred }
+            val videoPool = originalAudible.ifEmpty { audibleVideos }.ifEmpty { silentVideos }
+            val orderedVideos = videoPool.filter { it.companionAudioUrl == null && !it.isHls } +
+                videoPool.filter { it.companionAudioUrl != null || it.isHls }
+            val mergedVideos = orderedVideos.take(8)
+
+            val combinedAudios = (primary.audioPreviewCandidates + extra.audioPreviewCandidates)
                 .distinctBy { it.url }
-                .take(8)
+            val originalAudios = combinedAudios.filter { it.isOriginalAudioPreferred }
+            val mergedAudios = originalAudios.ifEmpty { combinedAudios }.take(8)
+
             val bestVideoCandidate = mergedVideos.firstOrNull()
+            val bestAudioCandidate = mergedAudios.firstOrNull()
             val updated = primary.copy(
-                audioPreviewUrl = primary.audioPreviewUrl ?: extra.audioPreviewUrl,
+                audioPreviewUrl = bestAudioCandidate?.url ?: primary.audioPreviewUrl ?: extra.audioPreviewUrl,
                 videoPreviewUrl = bestVideoCandidate?.url ?: primary.videoPreviewUrl ?: extra.videoPreviewUrl,
                 companionAudioUrl = bestVideoCandidate?.companionAudioUrl ?: primary.companionAudioUrl ?: extra.companionAudioUrl,
                 previewHeaders = bestVideoCandidate?.headers?.ifEmpty { primary.previewHeaders } ?: primary.previewHeaders.ifEmpty { extra.previewHeaders },
@@ -2851,20 +2874,12 @@ class YoutubeDlMediaEngine(
             if (baseCookie.isNotBlank() && baseHeaders.keys.none { it.equals("Cookie", ignoreCase = true) }) {
                 baseHeaders["Cookie"] = baseCookie
             }
-
-            data class Candidate(
-                val url: String,
-                val formatId: String,
-                val ext: String,
-                val vcodec: String,
-                val acodec: String,
-                val height: Int,
-                val abr: Double,
-                val tbr: Double,
-                val isProgressive: Boolean,
-                val isHls: Boolean,
-                val headers: Map<String, String>
-            )
+            val declaredVideoLangBase = (entry?.optNonNullString("language", "") ?: "")
+                .ifBlank { root.optNonNullString("language", "") }
+                .lowercase(Locale.US)
+                .substringBefore('-')
+                .substringBefore('_')
+                .trim()
 
             val candidates = buildList {
                 if (formats != null) {
@@ -2894,7 +2909,7 @@ class YoutubeDlMediaEngine(
                             merged["Cookie"] = fmtCookie
                         }
                         add(
-                            Candidate(
+                            RawPreviewCandidate(
                                 url = url,
                                 formatId = f.optNonNullString("format_id", ""),
                                 ext = ext,
@@ -2905,68 +2920,15 @@ class YoutubeDlMediaEngine(
                                 tbr = f.optDouble("tbr", 0.0).takeIf { !it.isNaN() } ?: 0.0,
                                 isProgressive = !isHlsOrDashSegments,
                                 isHls = isHls,
+                                language = f.optNonNullString("language", "").lowercase(Locale.US),
+                                formatNote = f.optNonNullString("format_note", "").lowercase(Locale.US),
+                                languagePreference = f.optInt("language_preference", Int.MIN_VALUE),
                                 headers = merged
                             )
                         )
                     }
                 }
             }
-
-            val nonWatermarkedMuxed = candidates.filter { c ->
-                c.vcodec != "none" &&
-                    c.acodec != "none" &&
-                    !(platform == PlatformSource.TIKTOK && c.formatId.contains("download", ignoreCase = true))
-            }
-            val anyMuxed = nonWatermarkedMuxed.ifEmpty {
-                candidates.filter { it.vcodec != "none" && it.acodec != "none" }
-            }
-
-            fun Candidate.isH264(): Boolean =
-                vcodec.startsWith("avc1") || vcodec.startsWith("h264")
-
-            val progMuxed = anyMuxed.filter { it.isProgressive }
-            val chosenProgMuxed = progMuxed
-                .filter { it.ext == "mp4" && it.isH264() && it.height in 360..720 }
-                .maxByOrNull { it.height }
-                ?: progMuxed.filter { it.ext == "mp4" && it.height in 360..720 }.maxByOrNull { it.height }
-                ?: progMuxed.filter { it.ext == "mp4" && it.isH264() && it.height in 1..1080 }.maxByOrNull { it.height }
-                ?: progMuxed.filter { it.ext == "mp4" && it.height in 1..1080 }.maxByOrNull { it.height }
-                ?: progMuxed.maxByOrNull { it.tbr }
-
-            val altProgMuxed = progMuxed
-                .filter { it.url != chosenProgMuxed?.url && it.ext == "mp4" }
-                .sortedWith(compareByDescending<Candidate> { it.isH264() }.thenBy { kotlin.math.abs(it.height - 480) })
-                .firstOrNull()
-
-            val audioOnly = candidates.filter { it.vcodec == "none" && it.acodec != "none" }
-            val progAudioOnly = audioOnly.filter { it.isProgressive }
-            val orderedProgM4a = progAudioOnly
-                .filter { it.ext == "m4a" || it.acodec.startsWith("mp4a") }
-                .sortedWith(
-                    compareBy<Candidate> { it.formatId.contains("drc", ignoreCase = true) }
-                        .thenByDescending { it.abr.coerceAtLeast(it.tbr) }
-                )
-            val orderedProgOther = progAudioOnly
-                .filter { cand -> orderedProgM4a.none { it.url == cand.url } }
-                .sortedByDescending { it.abr.coerceAtLeast(it.tbr) }
-            val orderedProgAudios = (orderedProgM4a + orderedProgOther).distinctBy { it.url }
-
-            val chosenAudioOnly = orderedProgAudios.firstOrNull()
-                ?: audioOnly.maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
-
-            val videoOnly = candidates.filter { it.vcodec != "none" && it.acodec == "none" }
-            val progVideoOnly = videoOnly.filter { it.isProgressive }
-            val chosenProgVideoOnly = progVideoOnly
-                .filter { it.ext == "mp4" && it.isH264() && it.height in 360..720 }
-                .maxByOrNull { it.height }
-                ?: progVideoOnly.filter { it.ext == "mp4" && it.height in 360..720 }.maxByOrNull { it.height }
-                ?: progVideoOnly.filter { it.ext == "mp4" && it.height in 1..1080 }.maxByOrNull { it.height }
-                ?: progVideoOnly.maxByOrNull { it.height }
-
-            val hlsFallbackMuxed = anyMuxed.filter { it.isHls }.maxByOrNull { it.height }
-                ?: candidates.filter { it.isHls && it.vcodec != "none" }.maxByOrNull { it.height }
-            val hlsAudioOnly = candidates.filter { it.isHls && it.vcodec == "none" }.maxByOrNull { it.abr.coerceAtLeast(it.tbr) }
-            val mediaHasAnyAudio = audioOnly.isNotEmpty() || anyMuxed.isNotEmpty()
 
             val topUrl = (entry ?: root).optString("url").trim()
                 .takeIf { url ->
@@ -2977,7 +2939,143 @@ class YoutubeDlMediaEngine(
                         !url.contains(".mpd", ignoreCase = true)
                 }
 
+            return extractPreviewStreamsFromCandidates(
+                candidates = candidates,
+                platform = platform,
+                declaredVideoLangBase = declaredVideoLangBase,
+                topUrl = topUrl,
+                baseHeaders = baseHeaders
+            )
+        }
+
+        internal fun extractPreviewStreamsFromCandidates(
+            candidates: List<RawPreviewCandidate>,
+            platform: PlatformSource,
+            declaredVideoLangBase: String = "",
+            topUrl: String? = null,
+            baseHeaders: Map<String, String> = emptyMap()
+        ): PreviewStreams {
+            fun normalizeLangBase(code: String): String =
+                code.lowercase(Locale.US).substringBefore('-').substringBefore('_').trim()
+
+            fun RawPreviewCandidate.originalAudioRank(): Int {
+                if (formatNote.contains("descriptive") || languagePreference <= -10) return -1
+                if (languagePreference >= 10 || formatNote.contains("original")) return 4
+                val candLangBase = normalizeLangBase(language)
+                if (declaredVideoLangBase.isNotBlank() && candLangBase == declaredVideoLangBase) return 3
+                if (languagePreference >= 5 || formatNote.contains("(default)")) return 1
+                return 0
+            }
+
+            fun RawPreviewCandidate.isH264(): Boolean =
+                vcodec.startsWith("avc1") || vcodec.startsWith("h264")
+
+            val nonWatermarkedMuxed = candidates.filter { c ->
+                c.vcodec != "none" &&
+                    c.acodec != "none" &&
+                    !(platform == PlatformSource.TIKTOK && c.formatId.contains("download", ignoreCase = true))
+            }
+            val anyMuxed = nonWatermarkedMuxed.ifEmpty {
+                candidates.filter { it.vcodec != "none" && it.acodec != "none" }
+            }
+
+            val audioOnly = candidates.filter { it.vcodec == "none" && it.acodec != "none" }
+            val progAudioOnly = audioOnly.filter { it.isProgressive }
+            val distinctAudioLangs = audioOnly
+                .mapNotNull { it.language.takeIf(String::isNotBlank)?.let(::normalizeLangBase) }
+                .toSet()
+            val hasExplicitOriginalTrack = audioOnly.any { it.originalAudioRank() >= 3 }
+            val hasMultiAudioTracks = platform == PlatformSource.YOUTUBE && (
+                distinctAudioLangs.size > 1 ||
+                    audioOnly.any { it.languagePreference >= 10 || it.formatNote.contains("original") }
+                )
+
+            val preferredProgPool = if (hasMultiAudioTracks && hasExplicitOriginalTrack) {
+                progAudioOnly.filter { it.originalAudioRank() >= 3 }.ifEmpty { progAudioOnly }
+            } else {
+                progAudioOnly
+            }
+            val orderedProgM4a = preferredProgPool
+                .filter { it.ext == "m4a" || it.acodec.startsWith("mp4a") }
+                .sortedWith(
+                    compareByDescending<RawPreviewCandidate> { it.originalAudioRank() }
+                        .thenBy { it.formatId.contains("drc", ignoreCase = true) }
+                        .thenByDescending { it.abr.coerceAtLeast(it.tbr) }
+                )
+            val orderedProgOther = preferredProgPool
+                .filter { cand -> orderedProgM4a.none { it.url == cand.url } }
+                .sortedWith(
+                    compareByDescending<RawPreviewCandidate> { it.originalAudioRank() }
+                        .thenBy { it.formatId.contains("drc", ignoreCase = true) }
+                        .thenByDescending { it.abr.coerceAtLeast(it.tbr) }
+                )
+            val orderedProgAudios = (orderedProgM4a + orderedProgOther).distinctBy { it.url }
+
+            val hlsAudioOnly = candidates
+                .filter { it.isHls && it.vcodec == "none" }
+                .sortedWith(
+                    compareByDescending<RawPreviewCandidate> { it.originalAudioRank() }
+                        .thenByDescending { it.abr.coerceAtLeast(it.tbr) }
+                )
+                .firstOrNull()
+
+            val chosenAudioOnly = orderedProgAudios.firstOrNull()
+                ?: audioOnly.sortedWith(
+                    compareByDescending<RawPreviewCandidate> { it.originalAudioRank() }
+                        .thenByDescending { it.abr.coerceAtLeast(it.tbr) }
+                ).firstOrNull()
+
+            val progMuxed = anyMuxed.filter { it.isProgressive }
+            val chosenProgMuxed = progMuxed
+                .filter { it.ext == "mp4" && it.isH264() && it.height in 360..720 }
+                .sortedWith(compareByDescending<RawPreviewCandidate> { it.originalAudioRank() }.thenByDescending { it.height })
+                .firstOrNull()
+                ?: progMuxed.filter { it.ext == "mp4" && it.height in 360..720 }
+                    .sortedWith(compareByDescending<RawPreviewCandidate> { it.originalAudioRank() }.thenByDescending { it.height })
+                    .firstOrNull()
+                ?: progMuxed.filter { it.ext == "mp4" && it.isH264() && it.height in 1..1080 }
+                    .sortedWith(compareByDescending<RawPreviewCandidate> { it.originalAudioRank() }.thenByDescending { it.height })
+                    .firstOrNull()
+                ?: progMuxed.filter { it.ext == "mp4" && it.height in 1..1080 }
+                    .sortedWith(compareByDescending<RawPreviewCandidate> { it.originalAudioRank() }.thenByDescending { it.height })
+                    .firstOrNull()
+                ?: progMuxed.maxByOrNull { it.tbr }
+
+            val altProgMuxed = progMuxed
+                .filter { it.url != chosenProgMuxed?.url && it.ext == "mp4" }
+                .sortedWith(
+                    compareByDescending<RawPreviewCandidate> { it.originalAudioRank() }
+                        .thenByDescending { it.isH264() }
+                        .thenBy { kotlin.math.abs(it.height - 480) }
+                )
+                .firstOrNull()
+
+            val videoOnly = candidates.filter { it.vcodec != "none" && it.acodec == "none" }
+            val progVideoOnly = videoOnly.filter { it.isProgressive }
+            val chosenProgVideoOnly = progVideoOnly
+                .filter { it.ext == "mp4" && it.isH264() && it.height in 360..720 }
+                .maxByOrNull { it.height }
+                ?: progVideoOnly.filter { it.ext == "mp4" && it.height in 360..720 }.maxByOrNull { it.height }
+                ?: progVideoOnly.filter { it.ext == "mp4" && it.height in 1..1080 }.maxByOrNull { it.height }
+                ?: progVideoOnly.maxByOrNull { it.height }
+
+            val hlsFallbackMuxed = anyMuxed.filter { it.isHls }
+                .sortedWith(compareByDescending<RawPreviewCandidate> { it.originalAudioRank() }.thenByDescending { it.height })
+                .firstOrNull()
+                ?: candidates.filter { it.isHls && it.vcodec != "none" }.maxByOrNull { it.height }
+            val mediaHasAnyAudio = audioOnly.isNotEmpty() || anyMuxed.isNotEmpty()
+
+            // Multi-audio YouTube videos can carry an unverified/region-dubbed audio track inside single muxed itags (e.g. 18);
+            // prefer pairing split H.264 video with the verified original-language audio track whenever multi-audio dubs exist.
+            val splitVideoOriginalAudioReady = chosenProgVideoOnly != null && chosenAudioOnly != null && chosenAudioOnly.originalAudioRank() >= 3
+            val preferSplitOriginalOverMuxed = hasMultiAudioTracks &&
+                splitVideoOriginalAudioReady &&
+                (chosenProgMuxed == null || chosenProgMuxed.originalAudioRank() < 3)
+            val muxedIsOriginalPreferred = !hasMultiAudioTracks ||
+                (chosenProgMuxed != null && chosenProgMuxed.originalAudioRank() >= 3)
+
             val (resolvedVideo, resolvedCompanionAudio) = when {
+                preferSplitOriginalOverMuxed -> chosenProgVideoOnly!!.url to chosenAudioOnly!!.url
                 chosenProgMuxed != null -> chosenProgMuxed.url to null
                 chosenProgVideoOnly != null -> chosenProgVideoOnly.url to chosenAudioOnly?.url
                 hlsFallbackMuxed != null -> {
@@ -2987,39 +3085,72 @@ class YoutubeDlMediaEngine(
                 else -> topUrl to chosenAudioOnly?.url
             }
             val resolvedAudio = chosenAudioOnly?.url ?: resolvedVideo
-            val resolvedHeaders = chosenProgMuxed?.headers
-                ?: chosenProgVideoOnly?.headers
-                ?: hlsFallbackMuxed?.headers
-                ?: chosenAudioOnly?.headers
-                ?: baseHeaders
+            val resolvedHeaders = when {
+                preferSplitOriginalOverMuxed -> chosenProgVideoOnly!!.headers
+                else -> chosenProgMuxed?.headers
+                    ?: chosenProgVideoOnly?.headers
+                    ?: hlsFallbackMuxed?.headers
+                    ?: chosenAudioOnly?.headers
+                    ?: baseHeaders
+            }
+
+            fun buildSplitVideoOriginalCandidates(): List<PreviewStreamCandidate> {
+                if (chosenProgVideoOnly == null) return emptyList()
+                val pairingAudios = orderedProgAudios.take(3).ifEmpty { listOfNotNull(chosenAudioOnly) }
+                return pairingAudios.map { audioCand ->
+                    PreviewStreamCandidate(
+                        url = chosenProgVideoOnly.url,
+                        companionAudioUrl = audioCand.url,
+                        headers = chosenProgVideoOnly.headers,
+                        companionAudioHeaders = audioCand.headers,
+                        companionAudioIsHls = audioCand.isHls,
+                        isHls = false,
+                        hasAudio = true,
+                        isOriginalAudioPreferred = !hasMultiAudioTracks || audioCand.originalAudioRank() >= 3
+                    )
+                }
+            }
 
             val videoCandidateList = buildList {
-                chosenProgMuxed?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false, hasAudio = true))
+                if (preferSplitOriginalOverMuxed) {
+                    addAll(buildSplitVideoOriginalCandidates())
                 }
-                if (chosenProgVideoOnly != null) {
-                    val pairingAudios = orderedProgAudios.take(2).ifEmpty { listOfNotNull(chosenAudioOnly) }
-                    for (audioCand in pairingAudios) {
-                        add(
-                            PreviewStreamCandidate(
-                                url = chosenProgVideoOnly.url,
-                                companionAudioUrl = audioCand.url,
-                                headers = chosenProgVideoOnly.headers,
-                                companionAudioHeaders = audioCand.headers,
-                                companionAudioIsHls = audioCand.isHls,
-                                isHls = false,
-                                hasAudio = true
-                            )
+                chosenProgMuxed?.let {
+                    add(
+                        PreviewStreamCandidate(
+                            url = it.url,
+                            headers = it.headers,
+                            isHls = false,
+                            hasAudio = true,
+                            isOriginalAudioPreferred = !hasMultiAudioTracks || it.originalAudioRank() >= 3
                         )
-                    }
+                    )
+                }
+                if (!preferSplitOriginalOverMuxed) {
+                    addAll(buildSplitVideoOriginalCandidates())
                 }
                 altProgMuxed?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false, hasAudio = true))
+                    add(
+                        PreviewStreamCandidate(
+                            url = it.url,
+                            headers = it.headers,
+                            isHls = false,
+                            hasAudio = true,
+                            isOriginalAudioPreferred = !hasMultiAudioTracks || it.originalAudioRank() >= 3
+                        )
+                    )
                 }
                 hlsFallbackMuxed?.let { h ->
-                    val needsCompanion = h.acodec == "none"
+                    val needsCompanion = h.acodec == "none" || (hasMultiAudioTracks && h.originalAudioRank() < 3 && hlsAudioOnly != null)
                     val hlsCompanion = if (needsCompanion) (hlsAudioOnly ?: chosenAudioOnly) else null
-                    val hlsHasAudio = !needsCompanion || hlsCompanion != null
+                    val hlsHasAudio = h.acodec != "none" || hlsCompanion != null
+                    val hlsOrigPref = if (!hasMultiAudioTracks) {
+                        true
+                    } else if (hlsCompanion != null) {
+                        hlsCompanion.originalAudioRank() >= 3
+                    } else {
+                        h.originalAudioRank() >= 3
+                    }
                     if (hlsHasAudio || !mediaHasAnyAudio) {
                         add(
                             PreviewStreamCandidate(
@@ -3029,7 +3160,8 @@ class YoutubeDlMediaEngine(
                                 companionAudioHeaders = hlsCompanion?.headers ?: h.headers,
                                 companionAudioIsHls = hlsCompanion?.isHls == true,
                                 isHls = true,
-                                hasAudio = hlsHasAudio
+                                hasAudio = hlsHasAudio,
+                                isOriginalAudioPreferred = hlsOrigPref
                             )
                         )
                     }
@@ -3047,7 +3179,8 @@ class YoutubeDlMediaEngine(
                                 companionAudioHeaders = topComp?.headers ?: baseHeaders,
                                 companionAudioIsHls = topComp?.isHls == true,
                                 isHls = topIsHls,
-                                hasAudio = topHasAudio
+                                hasAudio = topHasAudio,
+                                isOriginalAudioPreferred = muxedIsOriginalPreferred || (topComp != null && topComp.originalAudioRank() >= 3)
                             )
                         )
                     }
@@ -3059,7 +3192,8 @@ class YoutubeDlMediaEngine(
                             companionAudioUrl = null,
                             headers = chosenProgVideoOnly.headers,
                             isHls = false,
-                            hasAudio = false
+                            hasAudio = false,
+                            isOriginalAudioPreferred = true
                         )
                     )
                 }
@@ -3067,28 +3201,88 @@ class YoutubeDlMediaEngine(
 
             val audioCandidateList = buildList {
                 for (audioCand in orderedProgAudios.take(3)) {
-                    add(PreviewStreamCandidate(url = audioCand.url, headers = audioCand.headers, isHls = audioCand.isHls, hasAudio = true))
+                    add(
+                        PreviewStreamCandidate(
+                            url = audioCand.url,
+                            headers = audioCand.headers,
+                            isHls = audioCand.isHls,
+                            hasAudio = true,
+                            isOriginalAudioPreferred = !hasMultiAudioTracks || audioCand.originalAudioRank() >= 3
+                        )
+                    )
                 }
                 if (orderedProgAudios.isEmpty()) {
                     chosenAudioOnly?.let {
-                        add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = it.isHls, hasAudio = true))
+                        add(
+                            PreviewStreamCandidate(
+                                url = it.url,
+                                headers = it.headers,
+                                isHls = it.isHls,
+                                hasAudio = true,
+                                isOriginalAudioPreferred = !hasMultiAudioTracks || it.originalAudioRank() >= 3
+                            )
+                        )
                     }
                 }
-                chosenProgMuxed?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false, hasAudio = true))
-                }
-                altProgMuxed?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = false, hasAudio = true))
+                if (!hasMultiAudioTracks || !hasExplicitOriginalTrack) {
+                    chosenProgMuxed?.let {
+                        add(
+                            PreviewStreamCandidate(
+                                url = it.url,
+                                headers = it.headers,
+                                isHls = false,
+                                hasAudio = true,
+                                isOriginalAudioPreferred = !hasMultiAudioTracks || it.originalAudioRank() >= 3
+                            )
+                        )
+                    }
+                    altProgMuxed?.let {
+                        add(
+                            PreviewStreamCandidate(
+                                url = it.url,
+                                headers = it.headers,
+                                isHls = false,
+                                hasAudio = true,
+                                isOriginalAudioPreferred = !hasMultiAudioTracks || it.originalAudioRank() >= 3
+                            )
+                        )
+                    }
                 }
                 hlsAudioOnly?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = true, hasAudio = true))
+                    add(
+                        PreviewStreamCandidate(
+                            url = it.url,
+                            headers = it.headers,
+                            isHls = true,
+                            hasAudio = true,
+                            isOriginalAudioPreferred = !hasMultiAudioTracks || it.originalAudioRank() >= 3
+                        )
+                    )
                 }
-                hlsFallbackMuxed?.let {
-                    add(PreviewStreamCandidate(url = it.url, headers = it.headers, isHls = true, hasAudio = true))
+                if (!hasMultiAudioTracks || !hasExplicitOriginalTrack) {
+                    hlsFallbackMuxed?.let {
+                        add(
+                            PreviewStreamCandidate(
+                                url = it.url,
+                                headers = it.headers,
+                                isHls = true,
+                                hasAudio = true,
+                                isOriginalAudioPreferred = !hasMultiAudioTracks || it.originalAudioRank() >= 3
+                            )
+                        )
+                    }
                 }
                 if (topUrl != null) {
                     val topIsHls = topUrl.contains(".m3u8", ignoreCase = true) || topUrl.contains("/hls_playlist/", ignoreCase = true)
-                    add(PreviewStreamCandidate(url = topUrl, headers = baseHeaders, isHls = topIsHls, hasAudio = true))
+                    add(
+                        PreviewStreamCandidate(
+                            url = topUrl,
+                            headers = baseHeaders,
+                            isHls = topIsHls,
+                            hasAudio = true,
+                            isOriginalAudioPreferred = !hasMultiAudioTracks
+                        )
+                    )
                 }
             }.distinctBy { it.url }.take(8)
 

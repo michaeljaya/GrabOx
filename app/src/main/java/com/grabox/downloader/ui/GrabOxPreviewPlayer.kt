@@ -360,6 +360,10 @@ class GrabOxPreviewController @OptIn(UnstableApi::class) constructor(
         isBuffering = true
         isInitialPreparing = true
         hasRenderedFirstFrame = false
+        Log.d(
+            "GrabOxPreview",
+            "Preparing ${mode.name} idx=$activeCandidateIndex orig=${candidate.isOriginalAudioPreferred} hasComp=${candidate.companionAudioUrl != null} urlHint=${candidate.url.substringAfter("itag=", "").substringBefore('&')} compHint=${candidate.companionAudioUrl?.substringAfter("itag=", "")?.substringBefore('&').orEmpty()}"
+        )
 
         val mediaSourceFactory = DefaultMediaSourceFactory(buildHttpFactory(candidate.headers))
         val primaryIsHls = candidate.isHls ||

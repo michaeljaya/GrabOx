@@ -86,8 +86,13 @@ object ErrorMapper {
             )
             "ffmpeg" in lower || "postprocessing" in lower || "conversion" in lower -> MappedError(
                 GrabOxErrorCode.ERR_FFMPEG_FAIL,
-                if (en) "Failed to process media through FFmpeg. Try another quality option."
-                else "Gagal memproses media melalui FFmpeg. Coba pilih kualitas lain."
+                if ("edit" in lower) {
+                    if (en) "Failed to process media edit through FFmpeg. Re-check the link or try another quality."
+                    else "Gagal memproses edit media melalui FFmpeg. Periksa ulang tautan atau pilih kualitas lain."
+                } else {
+                    if (en) "Failed to process media through FFmpeg. Try another quality option."
+                    else "Gagal memproses media melalui FFmpeg. Coba pilih kualitas lain."
+                }
             )
             isDuringDownload -> MappedError(
                 GrabOxErrorCode.ERR_UNKNOWN,

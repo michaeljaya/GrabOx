@@ -13,11 +13,18 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 class YoutubeDlMediaEngineTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     private fun quality(height: Int, label: String = "${height}p"): VideoQualityOption =
         VideoQualityOption(
@@ -409,18 +416,60 @@ class YoutubeDlMediaEngineTest {
             actualDurationMs = 60_000L,
             audioKbps = 320
         )
+        assertTrue(mp3Cmd.contains("-nostdin"))
+        assertTrue(mp3Cmd.contains("-map"))
+        assertTrue(mp3Cmd.contains("0:a:0"))
         assertTrue(mp3Cmd.contains("-ss"))
         assertTrue(mp3Cmd.contains("5.000"))
         assertTrue(mp3Cmd.contains("-t"))
         assertTrue(mp3Cmd.contains("20.000"))
         assertTrue(mp3Cmd.contains("libmp3lame"))
         assertTrue(mp3Cmd.contains("320k"))
-        assertTrue(mp3Cmd.contains("-q:a"))
+        assertTrue(mp3Cmd.contains("-compression_level"))
         assertTrue(mp3Cmd.contains("0"))
+        assertFalse(mp3Cmd.contains("-q:a"))
         assertTrue(mp3Cmd.contains("44100"))
-        assertTrue(mp3Cmd.any { it.contains("afade=t=in:st=0:d=2.000") })
+        assertTrue(mp3Cmd.any { it.contains("asetpts=PTS-STARTPTS") && it.contains("afade=t=in:st=0:d=2.000") })
         assertTrue(mp3Cmd.any { it.contains("afade=t=out:st=17.000:d=3.000") })
         assertTrue(mp3Cmd.any { it.contains("volume=1.68") && it.contains("alimiter=limit=0.87") && it.contains("aresample=resampler=soxr:osr=44100") })
+
+        // Verify start=0 fade config resets PTS and preserves exact 256kbps CBR + fallback compat mode
+        val fullFadeEdit = MediaEditConfig(
+            targetFormat = OutputFormat.MP3,
+            trimStartMs = 0L,
+            trimEndMs = 268_100L,
+            fadeInSeconds = 2,
+            fadeOutSeconds = 5,
+            volumePercent = 100,
+            isApplied = true
+        )
+        val mp3StartFadeCmd = YoutubeDlMediaEngine.buildAudioEditCommand(
+            ffmpegBin = "/lib/libffmpeg.so",
+            inputFile = rawIn,
+            outputFile = mp3Out,
+            edit = fullFadeEdit,
+            actualDurationMs = 268_100L,
+            audioKbps = 256
+        )
+        assertTrue(mp3StartFadeCmd.contains("256k"))
+        assertTrue(mp3StartFadeCmd.contains("-compression_level"))
+        assertFalse(mp3StartFadeCmd.contains("-q:a"))
+        assertTrue(mp3StartFadeCmd.any { it.contains("asetpts=PTS-STARTPTS") && it.contains("afade=t=out:st=263.100:d=5.000") })
+
+        val compatCmd = YoutubeDlMediaEngine.buildAudioEditCommand(
+            ffmpegBin = "/lib/libffmpeg.so",
+            inputFile = rawIn,
+            outputFile = mp3Out,
+            edit = edit,
+            actualDurationMs = 60_000L,
+            audioKbps = 256,
+            useCompatMode = true
+        )
+        assertTrue(compatCmd.contains("-err_detect"))
+        assertTrue(compatCmd.contains("ignore_err"))
+        assertTrue(compatCmd.contains("-ac"))
+        assertTrue(compatCmd.contains("2"))
+        assertTrue(compatCmd.any { it.contains("aresample=44100") && !it.contains("soxr") && !it.contains("acompressor") })
 
         val mp4In = File("in.mp4")
         val mp4Trim = File("trim.mp4")
@@ -445,11 +494,12 @@ class YoutubeDlMediaEngineTest {
             volumePercent = 200,
             clipDurationMs = 18_000L
         )
+        assertTrue(fxCmd.contains("-nostdin"))
         assertTrue(fxCmd.contains("-c:v"))
         assertTrue(fxCmd.contains("copy"))
         assertTrue(fxCmd.contains("aac"))
         assertTrue(fxCmd.contains("256k"))
-        assertTrue(fxCmd.any { it.contains("volume=2.82") && it.contains("alimiter=limit=0.87") })
+        assertTrue(fxCmd.any { it.contains("asetpts=PTS-STARTPTS") && it.contains("volume=2.82") && it.contains("alimiter=limit=0.87") })
         assertEquals(0.0, com.grabox.downloader.domain.MediaEditConfig.boostDbForPercent(100), 0.0001)
         assertEquals(9.0, com.grabox.downloader.domain.MediaEditConfig.boostDbForPercent(200), 0.0001)
         assertEquals(2.818, com.grabox.downloader.domain.MediaEditConfig.linearGainForPercent(200), 0.01)
@@ -765,5 +815,65 @@ class YoutubeDlMediaEngineTest {
                 isErrorRecovery = true
             )
         )
+    }
+
+    @Test
+    fun `validates ffmpeg shared library directory completeness strictly`() {
+        val libDir = tempFolder.newFolder("ffmpeg_usr_lib")
+        assertFalse(YoutubeDlMediaEngine.areFfmpegLibsIntact(libDir))
+
+        val required = listOf(
+            "libavcodec.so", "libavdevice.so", "libavfilter.so", "libavformat.so",
+            "libavutil.so", "libswresample.so", "libswscale.so", "libpostproc.so",
+            "libmp3lame.so", "libsoxr.so", "libx264.so"
+        )
+        required.forEach { File(libDir, it).writeBytes(byteArrayOf(1)) }
+        // Fewer than 30 entries still fails partial extraction check
+        assertFalse(YoutubeDlMediaEngine.areFfmpegLibsIntact(libDir))
+
+        repeat(22) { idx -> File(libDir, "libextra_$idx.so").writeBytes(byteArrayOf(1)) }
+        assertTrue(YoutubeDlMediaEngine.areFfmpegLibsIntact(libDir))
+
+        // Removing a single required library triggers repair detection
+        File(libDir, "libavfilter.so").delete()
+        assertFalse(YoutubeDlMediaEngine.areFfmpegLibsIntact(libDir))
+    }
+
+    @Test
+    fun `filters download work directory artifacts and summarizes ffmpeg error tail`() {
+        val dir = tempFolder.newFolder("dl_work")
+        val validWebm = File(dir, "media_k0Z6.webm").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val partFrag = File(dir, "media_k0Z6.webm.part-Frag3").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val tempFile = File(dir, "media_k0Z6.temp").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val infoJson = File(dir, "media_k0Z6.info.json").apply { writeText("{}") }
+        val thumbWebp = File(dir, "media_k0Z6.webp").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+
+        assertTrue(YoutubeDlMediaEngine.isDownloadMediaArtifact(validWebm))
+        assertFalse(YoutubeDlMediaEngine.isDownloadMediaArtifact(partFrag))
+        assertFalse(YoutubeDlMediaEngine.isDownloadMediaArtifact(tempFile))
+        assertFalse(YoutubeDlMediaEngine.isDownloadMediaArtifact(infoJson))
+        assertFalse(YoutubeDlMediaEngine.isDownloadMediaArtifact(thumbWebp))
+
+        val summary = YoutubeDlMediaEngine.summarizeFfmpegFailureTail(
+            "frame=0 fps=0.0\n[libmp3lame @ 0x1] Error initializing output stream\nConversion failed!",
+            exitCode = 1
+        )
+        assertTrue(summary.contains("exit 1:"))
+        assertTrue(summary.contains("Conversion failed!"))
+    }
+
+    @Test
+    fun `extracts yt-dlp version directly from python zipapp binary`() {
+        val fakeBin = File(tempFolder.newFolder("ytdlp_bin"), "yt-dlp")
+        val baos = ByteArrayOutputStream()
+        baos.write("#!/usr/bin/env python3\n".toByteArray(Charsets.US_ASCII))
+        ZipOutputStream(baos).use { zos ->
+            zos.putNextEntry(ZipEntry("yt_dlp/version.py"))
+            zos.write("__version__ = '2026.12.12'\nCHANNEL = 'stable'\n".toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+        }
+        fakeBin.writeBytes(baos.toByteArray())
+        assertEquals("2026.12.12", YoutubeDlMediaEngine.parseYtdlpZipAppVersion(fakeBin))
+        assertNull(YoutubeDlMediaEngine.parseYtdlpZipAppVersion(File(fakeBin.parentFile, "missing")))
     }
 }

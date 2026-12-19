@@ -26,6 +26,8 @@ import com.grabox.downloader.domain.grabOxStringsFor
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import com.yausername.youtubedl_common.SharedPrefsHelper
+import com.yausername.youtubedl_common.utils.ZipUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -49,6 +51,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantReadWriteLock
+import java.util.zip.ZipFile
 import kotlin.concurrent.read
 import kotlin.concurrent.write
 
@@ -87,7 +90,7 @@ class YoutubeDlMediaEngine(
                 purgeBrokenNativePackageDirsLocked()
                 YoutubeDL.getInstance().init(appContext)
                 FFmpeg.getInstance().init(appContext)
-                repairMissingYtdlpLocked()
+                repairMissingNativePackagesLocked()
                 initialized.set(true)
             }
             refreshEngineStatusSnapshot(trackVersionChanges = true)
@@ -333,7 +336,10 @@ class YoutubeDlMediaEngine(
 
                 val str = grabOxStringsFor(activeLanguage)
                 onProgress(0f, JobStatus.DOWNLOADING, "${str.statusDownloadStartPrefix} ${job.platform.displayName}...")
+                ensureFfmpegReady()
 
+                val editConfig = job.editConfig?.takeIf { it.isApplied }
+                val useRawAudioForEdit = job.outputFormat == OutputFormat.MP3 && editConfig != null
                 var lastError: Throwable? = null
                 var succeeded = false
 
@@ -343,8 +349,9 @@ class YoutubeDlMediaEngine(
                     outTemplate = outTemplate,
                     infoJsonPath = cachedInfoFile?.absolutePath,
                     useChunkedHttp = job.platform == PlatformSource.YOUTUBE,
-                    useYoutubeAltClient = false,
+                    youtubePlayerClient = null,
                     useRelaxedFormat = false,
+                    skipFixup = useRawAudioForEdit,
                     embedThumbnail = job.outputFormat == OutputFormat.MP3 && job.customThumbnailUriString.isNullOrBlank()
                 )
 
@@ -359,7 +366,7 @@ class YoutubeDlMediaEngine(
                     lastError = e
                 }
 
-                // Stage 2: Fresh default-client recovery without chunked-range header and with relaxed format selection
+                // Stage 2: Fresh fast-client recovery without chunked-range header and with relaxed format selection
                 if (!succeeded) {
                     checkNotCancelled(job.id)
                     cachedInfoFile?.delete()
@@ -370,8 +377,9 @@ class YoutubeDlMediaEngine(
                         outTemplate = outTemplate,
                         infoJsonPath = null,
                         useChunkedHttp = false,
-                        useYoutubeAltClient = false,
+                        youtubePlayerClient = if (job.platform == PlatformSource.YOUTUBE) FAST_YOUTUBE_CLIENTS else null,
                         useRelaxedFormat = true,
+                        skipFixup = useRawAudioForEdit,
                         embedThumbnail = job.outputFormat == OutputFormat.MP3 && job.customThumbnailUriString.isNullOrBlank()
                     )
                     try {
@@ -390,19 +398,20 @@ class YoutubeDlMediaEngine(
                 if (!succeeded) {
                     checkNotCancelled(job.id)
                     cleanWorkDirExcept(workDir)
-                    val str = grabOxStringsFor(activeLanguage)
+                    val stage3Str = grabOxStringsFor(activeLanguage)
                     onProgress(
                         0f,
                         JobStatus.DOWNLOADING,
-                        if (job.outputFormat == OutputFormat.MP3) str.statusFallbackMp3 else str.statusFallbackVideo
+                        if (job.outputFormat == OutputFormat.MP3) stage3Str.statusFallbackMp3 else stage3Str.statusFallbackVideo
                     )
                     val stage3Request = buildDownloadRequest(
                         job = job,
                         outTemplate = outTemplate,
                         infoJsonPath = null,
                         useChunkedHttp = false,
-                        useYoutubeAltClient = job.platform == PlatformSource.YOUTUBE,
+                        youtubePlayerClient = if (job.platform == PlatformSource.YOUTUBE) ALT_YOUTUBE_CLIENTS else null,
                         useRelaxedFormat = true,
+                        skipFixup = useRawAudioForEdit,
                         embedThumbnail = false
                     )
                     runDownloadExecute(stage3Request, job, onProgress)
@@ -414,8 +423,6 @@ class YoutubeDlMediaEngine(
                 }
 
                 checkNotCancelled(job.id)
-                val editConfig = job.editConfig?.takeIf { it.isApplied }
-                val useRawAudioForEdit = job.outputFormat == OutputFormat.MP3 && editConfig != null
                 val expectedExt = job.outputFormat.extension
                 val rawProducedFile = if (useRawAudioForEdit) {
                     findNewestDownloadArtifact(workDir)
@@ -488,17 +495,7 @@ class YoutubeDlMediaEngine(
 
     private fun findNewestDownloadArtifact(workDir: File): File? {
         return workDir.listFiles()
-            ?.filter { file ->
-                file.isFile &&
-                    file.length() > 0L &&
-                    !file.name.endsWith(".part", ignoreCase = true) &&
-                    !file.name.endsWith(".ytdl", ignoreCase = true) &&
-                    !file.name.endsWith(".tmp", ignoreCase = true) &&
-                    !file.name.endsWith(".jpg", ignoreCase = true) &&
-                    !file.name.endsWith(".jpeg", ignoreCase = true) &&
-                    !file.name.endsWith(".webp", ignoreCase = true) &&
-                    !file.name.endsWith(".png", ignoreCase = true)
-            }
+            ?.filter { isDownloadMediaArtifact(it) }
             ?.maxByOrNull { it.lastModified() }
     }
 
@@ -511,10 +508,19 @@ class YoutubeDlMediaEngine(
         workDir: File,
         onProgress: (progressPercent: Float, status: JobStatus, detail: String) -> Unit
     ): File {
-        val (ffmpegBin, ldLibPath) = resolveFfmpegEnv()
+        ensureFfmpegReady()
+        var (ffmpegBin, ldLibPath) = resolveFfmpegEnv()
             ?: throw IOException("Komponen FFmpeg tidak tersedia untuk memproses edit.")
 
-        val actualDurationMs = probeMediaDurationMs(ffmpegBin, ldLibPath, inputFile)
+        var actualDurationMs = probeMediaDurationMs(ffmpegBin, ldLibPath, inputFile)
+        if (actualDurationMs <= 0L) {
+            ensureFfmpegReady(forceVerifyProbe = true)
+            resolveFfmpegEnv()?.let { (repairedBin, repairedLd) ->
+                ffmpegBin = repairedBin
+                ldLibPath = repairedLd
+            }
+            actualDurationMs = probeMediaDurationMs(ffmpegBin, ldLibPath, inputFile)
+        }
         val norm = editConfig.normalized(actualDurationMs)
         val needsTrim = norm.hasTrim(actualDurationMs)
         val needsAudioFx = norm.hasAudioEffects()
@@ -524,7 +530,6 @@ class YoutubeDlMediaEngine(
                 if (!needsTrim && !needsAudioFx && inputFile.extension.equals("mp3", ignoreCase = true)) {
                     return inputFile
                 }
-                val str = grabOxStringsFor(activeLanguage)
                 val mp3Detail = if (activeLanguage == AppLanguage.ENG) {
                     "Trimming & processing MP3 audio ($audioKbps kbps)..."
                 } else {
@@ -533,35 +538,66 @@ class YoutubeDlMediaEngine(
                 val expectedOutDurMs = norm.effectiveClipDurationMs(actualDurationMs).takeIf { it > 0L } ?: actualDurationMs
                 onProgress(92f, JobStatus.PROCESSING_FFMPEG, mp3Detail)
                 val outMp3 = File(workDir, "edited_${System.currentTimeMillis()}.mp3")
-                val cmd = buildAudioEditCommand(
+                val progressCb: (Float, Long?) -> Unit = { frac, etaSec ->
+                    val lang = activeLanguage
+                    val base = if (lang == AppLanguage.ENG) {
+                        "Trimming & processing MP3 audio"
+                    } else {
+                        "Memangkas & memproses audio MP3"
+                    }
+                    val pct = (92f + frac.coerceIn(0f, 1f) * 7f).coerceIn(92f, 99f)
+                    val etaSuffix = etaSec?.takeIf { it > 0L }?.let { " • ${formatCompactEta(it, lang)}" }.orEmpty()
+                    onProgress(pct, JobStatus.PROCESSING_FFMPEG, String.format(Locale.US, "%s %.0f%%%s", base, pct, etaSuffix))
+                }
+                val primaryCmd = buildAudioEditCommand(
                     ffmpegBin = ffmpegBin.absolutePath,
                     inputFile = inputFile,
                     outputFile = outMp3,
                     edit = norm,
                     actualDurationMs = actualDurationMs,
-                    audioKbps = audioKbps
+                    audioKbps = audioKbps,
+                    useCompatMode = false
                 )
-                if (!runCancellableFfmpegCommand(
-                        jobId = jobId,
-                        cmd = cmd,
-                        ldLibPath = ldLibPath,
-                        expectedOutput = outMp3,
-                        expectedDurationMs = expectedOutDurMs
-                    ) { frac, etaSec ->
-                        val lang = activeLanguage
-                        val base = if (lang == AppLanguage.ENG) {
-                            "Trimming & processing MP3 audio"
-                        } else {
-                            "Memangkas & memproses audio MP3"
-                        }
-                        val pct = (92f + frac.coerceIn(0f, 1f) * 7f).coerceIn(92f, 99f)
-                        val etaSuffix = etaSec?.takeIf { it > 0L }?.let { " • ${formatCompactEta(it, lang)}" }.orEmpty()
-                        onProgress(pct, JobStatus.PROCESSING_FFMPEG, String.format(Locale.US, "%s %.0f%%%s", base, pct, etaSuffix))
-                    }
-                ) {
+                val primaryRes = runCancellableFfmpegCommand(
+                    jobId = jobId,
+                    cmd = primaryCmd,
+                    ldLibPath = ldLibPath,
+                    expectedOutput = outMp3,
+                    expectedDurationMs = expectedOutDurMs,
+                    onFfmpegProgress = progressCb
+                )
+                if (!primaryRes.succeeded) {
                     outMp3.delete()
                     checkNotCancelled(jobId)
-                    throw IOException("FFmpeg gagal memproses edit audio MP3.")
+                    ensureFfmpegReady(forceVerifyProbe = true)
+                    resolveFfmpegEnv()?.let { (repairedBin, repairedLd) ->
+                        ffmpegBin = repairedBin
+                        ldLibPath = repairedLd
+                    }
+                    val compatCmd = buildAudioEditCommand(
+                        ffmpegBin = ffmpegBin.absolutePath,
+                        inputFile = inputFile,
+                        outputFile = outMp3,
+                        edit = norm,
+                        actualDurationMs = actualDurationMs,
+                        audioKbps = audioKbps,
+                        useCompatMode = true
+                    )
+                    val compatRes = runCancellableFfmpegCommand(
+                        jobId = jobId,
+                        cmd = compatCmd,
+                        ldLibPath = ldLibPath,
+                        expectedOutput = outMp3,
+                        expectedDurationMs = expectedOutDurMs,
+                        onFfmpegProgress = progressCb
+                    )
+                    if (!compatRes.succeeded) {
+                        outMp3.delete()
+                        checkNotCancelled(jobId)
+                        val reason = compatRes.errorSummary.ifBlank { primaryRes.errorSummary }
+                        val suffix = if (reason.isNotBlank()) " ($reason)" else ""
+                        throw IOException("FFmpeg gagal memproses edit audio MP3$suffix.")
+                    }
                 }
                 inputFile.delete()
                 outMp3
@@ -590,27 +626,28 @@ class YoutubeDlMediaEngine(
                     )
                     val stageBasePct = 92f
                     val stageSpanPct = if (needsAudioFx) 3f else 7f
-                    if (!runCancellableFfmpegCommand(
-                            jobId = jobId,
-                            cmd = trimCmd,
-                            ldLibPath = ldLibPath,
-                            expectedOutput = trimmedFile,
-                            expectedDurationMs = expectedClipDurMs
-                        ) { frac, etaSec ->
-                            val lang = activeLanguage
-                            val base = if (lang == AppLanguage.ENG) {
-                                "Trimming & processing MP4 video"
-                            } else {
-                                "Memangkas & memproses video MP4"
-                            }
-                            val pct = (stageBasePct + frac.coerceIn(0f, 1f) * stageSpanPct).coerceIn(92f, 99f)
-                            val etaSuffix = etaSec?.takeIf { it > 0L }?.let { " • ${formatCompactEta(it, lang)}" }.orEmpty()
-                            onProgress(pct, JobStatus.PROCESSING_FFMPEG, String.format(Locale.US, "%s %.0f%%%s", base, pct, etaSuffix))
+                    val trimRes = runCancellableFfmpegCommand(
+                        jobId = jobId,
+                        cmd = trimCmd,
+                        ldLibPath = ldLibPath,
+                        expectedOutput = trimmedFile,
+                        expectedDurationMs = expectedClipDurMs
+                    ) { frac, etaSec ->
+                        val lang = activeLanguage
+                        val base = if (lang == AppLanguage.ENG) {
+                            "Trimming & processing MP4 video"
+                        } else {
+                            "Memangkas & memproses video MP4"
                         }
-                    ) {
+                        val pct = (stageBasePct + frac.coerceIn(0f, 1f) * stageSpanPct).coerceIn(92f, 99f)
+                        val etaSuffix = etaSec?.takeIf { it > 0L }?.let { " • ${formatCompactEta(it, lang)}" }.orEmpty()
+                        onProgress(pct, JobStatus.PROCESSING_FFMPEG, String.format(Locale.US, "%s %.0f%%%s", base, pct, etaSuffix))
+                    }
+                    if (!trimRes.succeeded) {
                         trimmedFile.delete()
                         checkNotCancelled(jobId)
-                        throw IOException("FFmpeg gagal memangkas video MP4.")
+                        val suffix = trimRes.errorSummary.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                        throw IOException("FFmpeg gagal memangkas edit video MP4$suffix.")
                     }
                     if (currentFile != trimmedFile) currentFile.delete()
                     currentFile = trimmedFile
@@ -623,6 +660,19 @@ class YoutubeDlMediaEngine(
                         .takeIf { it > 0L }
                         ?: norm.effectiveClipDurationMs(actualDurationMs)
                     val fxFile = File(workDir, "fx_mp4_${System.currentTimeMillis()}.mp4")
+                    val stageBasePct = if (needsTrim) 95f else 92f
+                    val stageSpanPct = 99f - stageBasePct
+                    val fxProgressCb: (Float, Long?) -> Unit = { frac, etaSec ->
+                        val lang = activeLanguage
+                        val base = if (lang == AppLanguage.ENG) {
+                            "Trimming & processing MP4 video"
+                        } else {
+                            "Memangkas & memproses video MP4"
+                        }
+                        val pct = (stageBasePct + frac.coerceIn(0f, 1f) * stageSpanPct).coerceIn(stageBasePct, 99f)
+                        val etaSuffix = etaSec?.takeIf { it > 0L }?.let { " • ${formatCompactEta(it, lang)}" }.orEmpty()
+                        onProgress(pct, JobStatus.PROCESSING_FFMPEG, String.format(Locale.US, "%s %.0f%%%s", base, pct, etaSuffix))
+                    }
                     val fxCmd = buildVideoAudioEffectsCommand(
                         ffmpegBin = ffmpegBin.absolutePath,
                         inputFile = currentFile,
@@ -630,31 +680,50 @@ class YoutubeDlMediaEngine(
                         fadeInSeconds = norm.fadeInSeconds,
                         fadeOutSeconds = norm.fadeOutSeconds,
                         volumePercent = norm.volumePercent,
-                        clipDurationMs = currentDurMs
+                        clipDurationMs = currentDurMs,
+                        useCompatMode = false
                     )
-                    val stageBasePct = if (needsTrim) 95f else 92f
-                    val stageSpanPct = 99f - stageBasePct
-                    if (!runCancellableFfmpegCommand(
-                            jobId = jobId,
-                            cmd = fxCmd,
-                            ldLibPath = ldLibPath,
-                            expectedOutput = fxFile,
-                            expectedDurationMs = currentDurMs
-                        ) { frac, etaSec ->
-                            val lang = activeLanguage
-                            val base = if (lang == AppLanguage.ENG) {
-                                "Trimming & processing MP4 video"
-                            } else {
-                                "Memangkas & memproses video MP4"
-                            }
-                            val pct = (stageBasePct + frac.coerceIn(0f, 1f) * stageSpanPct).coerceIn(stageBasePct, 99f)
-                            val etaSuffix = etaSec?.takeIf { it > 0L }?.let { " • ${formatCompactEta(it, lang)}" }.orEmpty()
-                            onProgress(pct, JobStatus.PROCESSING_FFMPEG, String.format(Locale.US, "%s %.0f%%%s", base, pct, etaSuffix))
-                        }
-                    ) {
+                    val fxRes = runCancellableFfmpegCommand(
+                        jobId = jobId,
+                        cmd = fxCmd,
+                        ldLibPath = ldLibPath,
+                        expectedOutput = fxFile,
+                        expectedDurationMs = currentDurMs,
+                        onFfmpegProgress = fxProgressCb
+                    )
+                    if (!fxRes.succeeded) {
                         fxFile.delete()
                         checkNotCancelled(jobId)
-                        throw IOException("FFmpeg gagal memproses efek audio pada MP4.")
+                        ensureFfmpegReady(forceVerifyProbe = true)
+                        resolveFfmpegEnv()?.let { (repairedBin, repairedLd) ->
+                            ffmpegBin = repairedBin
+                            ldLibPath = repairedLd
+                        }
+                        val compatFxCmd = buildVideoAudioEffectsCommand(
+                            ffmpegBin = ffmpegBin.absolutePath,
+                            inputFile = currentFile,
+                            outputFile = fxFile,
+                            fadeInSeconds = norm.fadeInSeconds,
+                            fadeOutSeconds = norm.fadeOutSeconds,
+                            volumePercent = norm.volumePercent,
+                            clipDurationMs = currentDurMs,
+                            useCompatMode = true
+                        )
+                        val compatFxRes = runCancellableFfmpegCommand(
+                            jobId = jobId,
+                            cmd = compatFxCmd,
+                            ldLibPath = ldLibPath,
+                            expectedOutput = fxFile,
+                            expectedDurationMs = currentDurMs,
+                            onFfmpegProgress = fxProgressCb
+                        )
+                        if (!compatFxRes.succeeded) {
+                            fxFile.delete()
+                            checkNotCancelled(jobId)
+                            val reason = compatFxRes.errorSummary.ifBlank { fxRes.errorSummary }
+                            val suffix = if (reason.isNotBlank()) " ($reason)" else ""
+                            throw IOException("FFmpeg gagal memproses efek edit audio pada MP4$suffix.")
+                        }
                     }
                     if (currentFile != fxFile) currentFile.delete()
                     currentFile = fxFile
@@ -696,6 +765,11 @@ class YoutubeDlMediaEngine(
         return infoOut.contains("Audio:")
     }
 
+    private data class FfmpegExecResult(
+        val succeeded: Boolean,
+        val errorSummary: String = ""
+    )
+
     private fun runCancellableFfmpegCommand(
         jobId: String,
         cmd: List<String>,
@@ -703,8 +777,8 @@ class YoutubeDlMediaEngine(
         expectedOutput: File,
         expectedDurationMs: Long = 0L,
         onFfmpegProgress: ((fraction: Float, etaSeconds: Long?) -> Unit)? = null
-    ): Boolean {
-        if (cancelledJobIds.contains(jobId)) return false
+    ): FfmpegExecResult {
+        if (cancelledJobIds.contains(jobId)) return FfmpegExecResult(false, "cancelled")
         return runCatching {
             val process = ProcessBuilder(cmd).apply {
                 environment()["LD_LIBRARY_PATH"] = ldLibPath
@@ -765,14 +839,19 @@ class YoutubeDlMediaEngine(
                 }
                 val exitCode = process.waitFor()
                 val ok = exitCode == 0 && expectedOutput.exists() && expectedOutput.length() > 0L
+                val tailStr = tailBuffer.toString()
                 if (!ok) {
-                    android.util.Log.w("GrabOxEngine", "FFmpeg edit exited ($exitCode): ${tailBuffer.toString().takeLast(600)}")
+                    android.util.Log.w("GrabOxEngine", "FFmpeg edit exited ($exitCode): ${tailStr.takeLast(600)}")
+                    FfmpegExecResult(false, summarizeFfmpegFailureTail(tailStr, exitCode))
+                } else {
+                    FfmpegExecResult(true)
                 }
-                ok
             } finally {
                 activeFfmpegProcesses.remove(jobId, process)
             }
-        }.getOrDefault(false)
+        }.getOrElse { err ->
+            FfmpegExecResult(false, err.message.orEmpty().take(120))
+        }
     }
 
     internal data class RawFormatInfo(
@@ -1192,8 +1271,9 @@ class YoutubeDlMediaEngine(
         outTemplate: String,
         infoJsonPath: String?,
         useChunkedHttp: Boolean,
-        useYoutubeAltClient: Boolean,
+        youtubePlayerClient: String?,
         useRelaxedFormat: Boolean,
+        skipFixup: Boolean,
         embedThumbnail: Boolean
     ): YoutubeDLRequest {
         val request = if (infoJsonPath != null) {
@@ -1213,8 +1293,8 @@ class YoutubeDlMediaEngine(
             if (useChunkedHttp) {
                 addOption("--http-chunk-size", "10M")
             }
-            if (useYoutubeAltClient && infoJsonPath == null) {
-                addOption("--extractor-args", "youtube:player_client=$ALT_YOUTUBE_CLIENTS")
+            if (!youtubePlayerClient.isNullOrBlank() && infoJsonPath == null) {
+                addOption("--extractor-args", "youtube:player_client=$youtubePlayerClient")
             }
             if (job.platform == PlatformSource.YOUTUBE && infoJsonPath == null) {
                 resolveQuickJsRuntimeArg()?.let { addOption("--js-runtimes", it) }
@@ -1237,10 +1317,15 @@ class YoutubeDlMediaEngine(
                         "-f",
                         if (useRelaxedFormat) {
                             "bestaudio[ext=m4a]/bestaudio/best[height<=720]/best"
+                        } else if (isEditRawAudio) {
+                            "bestaudio[acodec^=opus]/bestaudio[ext=m4a]/bestaudio/best[height<=720]/best"
                         } else {
                             "bestaudio/best[height<=720]/best"
                         }
                     )
+                    if (isEditRawAudio && skipFixup) {
+                        addOption("--fixup", "never")
+                    }
                     if (!isEditRawAudio) {
                         addOption("-x")
                         addOption("--audio-format", "mp3")
@@ -1384,7 +1469,19 @@ class YoutubeDlMediaEngine(
     }
 
     override fun getExtractorVersion(): String? {
-        return runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull()
+        val prefVer = runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+        if (prefVer != null) return prefVer
+
+        val ytdlpBin = File(appContext.noBackupFilesDir, "youtubedl-android/yt-dlp/yt-dlp")
+        val probedVer = parseYtdlpZipAppVersion(ytdlpBin)
+        if (!probedVer.isNullOrBlank()) {
+            runCatching {
+                SharedPrefsHelper.update(appContext, "dlpVersion", probedVer)
+                SharedPrefsHelper.update(appContext, "dlpVersionName", probedVer)
+            }
+        }
+        return probedVer
     }
 
     override fun getEngineStatus(): EngineStatusInfo = cachedEngineStatus.get()
@@ -1521,6 +1618,10 @@ class YoutubeDlMediaEngine(
                 targetFile.setExecutable(true, false)
                 tempFile.delete()
             }
+            runCatching {
+                SharedPrefsHelper.update(appContext, "dlpVersion", prepared.tag)
+                SharedPrefsHelper.update(appContext, "dlpVersionName", prepared.tag)
+            }
             true
         } catch (_: Throwable) {
             tempFile.delete()
@@ -1605,7 +1706,7 @@ class YoutubeDlMediaEngine(
         val binDir = File(appContext.applicationInfo.nativeLibraryDir)
         return File(binDir, "libffmpeg.so").exists() &&
             File(binDir, "libqjs.so").exists() &&
-            ffLibDir.listFiles()?.isNotEmpty() == true &&
+            areFfmpegLibsIntact(ffLibDir) &&
             pyLibDir.listFiles()?.isNotEmpty() == true &&
             certPem.exists() && certPem.length() > 0L &&
             ytdlpBin.exists() && ytdlpBin.length() > 0L
@@ -1615,7 +1716,7 @@ class YoutubeDlMediaEngine(
         val baseDir = File(appContext.noBackupFilesDir, "youtubedl-android")
         val ffDir = File(baseDir, "packages/ffmpeg")
         val ffLibDir = File(ffDir, "usr/lib")
-        if (ffDir.exists() && ffLibDir.listFiles().isNullOrEmpty()) {
+        if (ffDir.exists() && !areFfmpegLibsIntact(ffLibDir)) {
             ffDir.deleteRecursively()
         }
         val pyDir = File(baseDir, "packages/python")
@@ -1623,6 +1724,38 @@ class YoutubeDlMediaEngine(
         val certPem = File(pyDir, "usr/etc/tls/cert.pem")
         if (pyDir.exists() && (pyLibDir.listFiles().isNullOrEmpty() || !certPem.exists() || certPem.length() == 0L)) {
             pyDir.deleteRecursively()
+        }
+    }
+
+    private fun repairMissingFfmpegLocked(forceReextract: Boolean = false) {
+        val baseDir = File(appContext.noBackupFilesDir, "youtubedl-android")
+        val ffDir = File(baseDir, "packages/ffmpeg")
+        val ffLibDir = File(ffDir, "usr/lib")
+        val binDir = File(appContext.applicationInfo.nativeLibraryDir)
+        val ffZip = File(binDir, "libffmpeg.zip.so")
+        if ((forceReextract || !areFfmpegLibsIntact(ffLibDir)) && ffZip.exists()) {
+            // Re-extract directly via ZipUtils because FFmpeg.init() returns early when FFmpeg.initialized == true
+            runCatching {
+                ffDir.deleteRecursively()
+                ffDir.mkdirs()
+                ZipUtils.unzip(ffZip, ffDir)
+                SharedPrefsHelper.update(appContext, "ffmpegLibVersion", ffZip.length().toString())
+            }.onFailure { err ->
+                android.util.Log.w("GrabOxEngine", "Direct FFmpeg package repair failed: ${err.message}")
+            }
+        }
+    }
+
+    private fun ensureFfmpegReady(forceVerifyProbe: Boolean = false) {
+        val baseDir = File(appContext.noBackupFilesDir, "youtubedl-android")
+        val ffLibDir = File(baseDir, "packages/ffmpeg/usr/lib")
+        val needsCheck = forceVerifyProbe || !areFfmpegLibsIntact(ffLibDir)
+        if (!needsCheck) return
+        synchronized(initLock) {
+            val probeBroken = forceVerifyProbe && probeFfmpegVersion() == null
+            if (!areFfmpegLibsIntact(ffLibDir) || probeBroken) {
+                repairMissingFfmpegLocked(forceReextract = probeBroken)
+            }
         }
     }
 
@@ -1643,6 +1776,7 @@ class YoutubeDlMediaEngine(
 
     private fun repairMissingNativePackagesLocked() {
         repairMissingYtdlpLocked()
+        repairMissingFfmpegLocked(forceReextract = false)
     }
 
     private suspend fun checkStableUpstreamComponentVersions(): Pair<String?, String?> = coroutineScope {
@@ -2253,6 +2387,7 @@ class YoutubeDlMediaEngine(
             outputCoverFile: File
         ): List<String> = buildList {
             add(ffmpegBin)
+            add("-nostdin")
             add("-y")
             add("-i")
             add(sourceFile.absolutePath)
@@ -2284,6 +2419,7 @@ class YoutubeDlMediaEngine(
             outputFile: File
         ): List<String> = listOf(
             ffmpegBin,
+            "-nostdin",
             "-y",
             "-i", inputVideo.absolutePath,
             "-i", coverImage.absolutePath,
@@ -2309,6 +2445,7 @@ class YoutubeDlMediaEngine(
             outputFile: File
         ): List<String> = buildList {
             add(ffmpegBin)
+            add("-nostdin")
             add("-y")
             add("-i")
             add(inputAudio.absolutePath)
@@ -2701,7 +2838,8 @@ class YoutubeDlMediaEngine(
             fadeOutSeconds: Int,
             volumePercent: Int,
             clipDurationMs: Long,
-            resetPts: Boolean = false
+            resetPts: Boolean = false,
+            useCompatMode: Boolean = false
         ): String? {
             val filters = mutableListOf<String>()
             val clipSec = clipDurationMs.coerceAtLeast(0L) / 1000.0
@@ -2721,7 +2859,7 @@ class YoutubeDlMediaEngine(
                 filters += "volume=0"
             } else if (clampedVol != 100) {
                 val gain = MediaEditConfig.linearGainForPercent(clampedVol)
-                if (clampedVol > 100) {
+                if (clampedVol > 100 && !useCompatMode) {
                     val boostFraction = (clampedVol - 100) / 100.0
                     val ratio = 1.2 + (boostFraction * 0.8)
                     // Run in 32-bit float with gentle soft-knee RMS leveling and program-adaptive lookahead true-peak ceiling (-1.2 dBFS)
@@ -2734,7 +2872,8 @@ class YoutubeDlMediaEngine(
                     filters += String.format(Locale.US, "volume=%.2f", gain)
                     filters += "alimiter=limit=0.87:attack=10:release=260:asc=1:asc_level=0.8:level=0"
                 } else {
-                    filters += String.format(Locale.US, "volume=%.2f", gain)
+                    val safeCompatGain = if (useCompatMode) minOf(gain, 2.0) else gain
+                    filters += String.format(Locale.US, "volume=%.2f", safeCompatGain)
                 }
             }
 
@@ -2751,7 +2890,8 @@ class YoutubeDlMediaEngine(
             outputFile: File,
             edit: MediaEditConfig,
             actualDurationMs: Long,
-            audioKbps: Int
+            audioKbps: Int,
+            useCompatMode: Boolean = false
         ): List<String> = buildList {
             val norm = edit.normalized(actualDurationMs)
             val needsTrim = norm.hasTrim(actualDurationMs)
@@ -2760,7 +2900,12 @@ class YoutubeDlMediaEngine(
                 ?: actualDurationMs
 
             add(ffmpegBin)
+            add("-nostdin")
             add("-y")
+            if (useCompatMode) {
+                add("-err_detect")
+                add("ignore_err")
+            }
             if (needsTrim && norm.trimStartMs > 0L) {
                 add("-ss")
                 add(formatSec(norm.trimStartMs))
@@ -2774,24 +2919,33 @@ class YoutubeDlMediaEngine(
             add("-vn")
             add("-sn")
             add("-dn")
+            add("-map")
+            add("0:a:0")
+            if (useCompatMode) {
+                add("-ac")
+                add("2")
+            }
             val filterChain = buildAudioFilterChain(
                 fadeInSeconds = norm.fadeInSeconds,
                 fadeOutSeconds = norm.fadeOutSeconds,
                 volumePercent = norm.volumePercent,
                 clipDurationMs = clipDurMs,
-                resetPts = needsTrim && norm.trimStartMs > 0L
+                resetPts = useCompatMode || (needsTrim && norm.trimStartMs > 0L) || norm.fadeInSeconds > 0 || norm.fadeOutSeconds > 0,
+                useCompatMode = useCompatMode
             )
+            val resampleFilter = if (useCompatMode) "aresample=44100" else "aresample=resampler=soxr:osr=44100"
             add("-af")
             if (filterChain != null) {
-                add("$filterChain,aresample=resampler=soxr:osr=44100")
+                add("$filterChain,$resampleFilter")
             } else {
-                add("aresample=resampler=soxr:osr=44100")
+                add(resampleFilter)
             }
             add("-c:a")
             add("libmp3lame")
             add("-b:a")
             add("${audioKbps}k")
-            add("-q:a")
+            // Use -compression_level 0 for max CBR LAME encoding quality; -q:a 0 overrides -b:a into VBR
+            add("-compression_level")
             add("0")
             add("-ar")
             add("44100")
@@ -2806,6 +2960,7 @@ class YoutubeDlMediaEngine(
             clipDurationMs: Long
         ): List<String> = buildList {
             add(ffmpegBin)
+            add("-nostdin")
             add("-y")
             if (trimStartMs > 0L) {
                 add("-ss")
@@ -2837,10 +2992,16 @@ class YoutubeDlMediaEngine(
             fadeInSeconds: Int,
             fadeOutSeconds: Int,
             volumePercent: Int,
-            clipDurationMs: Long
+            clipDurationMs: Long,
+            useCompatMode: Boolean = false
         ): List<String> = buildList {
             add(ffmpegBin)
+            add("-nostdin")
             add("-y")
+            if (useCompatMode) {
+                add("-err_detect")
+                add("ignore_err")
+            }
             add("-i")
             add(inputFile.absolutePath)
             add("-map")
@@ -2849,12 +3010,17 @@ class YoutubeDlMediaEngine(
             add("0:a:0")
             add("-c:v")
             add("copy")
+            if (useCompatMode) {
+                add("-ac")
+                add("2")
+            }
             val filterChain = buildAudioFilterChain(
                 fadeInSeconds = fadeInSeconds,
                 fadeOutSeconds = fadeOutSeconds,
                 volumePercent = volumePercent,
                 clipDurationMs = clipDurationMs,
-                resetPts = false
+                resetPts = useCompatMode || fadeInSeconds > 0 || fadeOutSeconds > 0,
+                useCompatMode = useCompatMode
             )
             if (filterChain != null) {
                 add("-af")
@@ -3082,7 +3248,9 @@ class YoutubeDlMediaEngine(
                 (chosenProgMuxed != null && chosenProgMuxed.originalAudioRank() >= 3)
 
             val (resolvedVideo, resolvedCompanionAudio) = when {
-                preferSplitOriginalOverMuxed -> chosenProgVideoOnly!!.url to chosenAudioOnly!!.url
+                chosenProgVideoOnly != null && chosenAudioOnly != null && preferSplitOriginalOverMuxed -> {
+                    chosenProgVideoOnly.url to chosenAudioOnly.url
+                }
                 chosenProgMuxed != null -> chosenProgMuxed.url to null
                 chosenProgVideoOnly != null -> chosenProgVideoOnly.url to chosenAudioOnly?.url
                 hlsFallbackMuxed != null -> {
@@ -3093,7 +3261,7 @@ class YoutubeDlMediaEngine(
             }
             val resolvedAudio = chosenAudioOnly?.url ?: resolvedVideo
             val resolvedHeaders = when {
-                preferSplitOriginalOverMuxed -> chosenProgVideoOnly!!.headers
+                chosenProgVideoOnly != null && preferSplitOriginalOverMuxed -> chosenProgVideoOnly.headers
                 else -> chosenProgMuxed?.headers
                     ?: chosenProgVideoOnly?.headers
                     ?: hlsFallbackMuxed?.headers
@@ -3315,6 +3483,76 @@ class YoutubeDlMediaEngine(
                 }
             }
             return map
+        }
+
+        private val REQUIRED_FFMPEG_LIB_NAMES = listOf(
+            "libavcodec.so",
+            "libavdevice.so",
+            "libavfilter.so",
+            "libavformat.so",
+            "libavutil.so",
+            "libswresample.so",
+            "libswscale.so",
+            "libpostproc.so",
+            "libmp3lame.so",
+            "libsoxr.so",
+            "libx264.so"
+        )
+
+        private val EXCLUDED_MEDIA_ARTIFACT_EXTS = setOf(
+            "part", "ytdl", "tmp", "temp", "aria2", "json", "txt", "description",
+            "m3u8", "mpd", "vtt", "srt", "ass", "jpg", "jpeg", "webp", "png", "avif"
+        )
+
+        internal fun areFfmpegLibsIntact(ffLibDir: File): Boolean {
+            if (!ffLibDir.isDirectory) return false
+            val entries = ffLibDir.listFiles() ?: return false
+            if (entries.size < 30) return false
+            return REQUIRED_FFMPEG_LIB_NAMES.all { libName ->
+                File(ffLibDir, libName).exists()
+            }
+        }
+
+        internal fun isDownloadMediaArtifact(file: File): Boolean {
+            if (!file.isFile || file.length() <= 0L) return false
+            val lower = file.name.lowercase(Locale.US)
+            if (".part" in lower || lower.endsWith(".info.json")) return false
+            val ext = file.extension.lowercase(Locale.US)
+            if (ext in EXCLUDED_MEDIA_ARTIFACT_EXTS) return false
+            return true
+        }
+
+        internal fun summarizeFfmpegFailureTail(tail: String, exitCode: Int): String {
+            val criticalLine = tail.lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .lastOrNull { line ->
+                    val l = line.lowercase(Locale.US)
+                    "error" in l || "invalid" in l || "cannot" in l ||
+                        "permission" in l || "no such" in l || "failed" in l || "unable" in l
+                }
+            val cleaned = criticalLine?.replace(Regex("""\s+"""), " ")?.take(140)
+            return if (!cleaned.isNullOrBlank()) {
+                "exit $exitCode: $cleaned"
+            } else {
+                "exit $exitCode"
+            }
+        }
+
+        internal fun parseYtdlpZipAppVersion(ytdlpBinary: File): String? {
+            if (!ytdlpBinary.isFile || ytdlpBinary.length() <= 0L) return null
+            return runCatching {
+                ZipFile(ytdlpBinary).use { zip ->
+                    val entry = zip.getEntry("yt_dlp/version.py") ?: return@use null
+                    val text = zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    Regex("""__version__\s*=\s*['"]([^'"]+)['"]""")
+                        .find(text)
+                        ?.groupValues
+                        ?.getOrNull(1)
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                }
+            }.getOrNull()
         }
     }
 }

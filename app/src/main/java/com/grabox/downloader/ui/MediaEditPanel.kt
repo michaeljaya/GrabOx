@@ -1272,7 +1272,7 @@ private fun InteractiveMediaTrimmerBar(
                             val next = points[i + 1]
                             val midX = (curr.x + next.x) / 2f
                             val midY = (curr.y + next.y) / 2f
-                            quadraticBezierTo(curr.x, curr.y, midX, midY)
+                            quadraticTo(curr.x, curr.y, midX, midY)
                         }
                         lineTo(points.last().x, points.last().y)
                     }

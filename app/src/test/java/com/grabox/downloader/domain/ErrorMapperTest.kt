@@ -50,5 +50,29 @@ class ErrorMapperTest {
 
         val storageEng = ErrorMapper.mapExtractorException("ENOSPC: no space left on device", isDuringDownload = true, language = AppLanguage.ENG)
         assertTrue(storageEng.userMessage.contains("Storage", ignoreCase = true))
+
+        val editFfmpegId = ErrorMapper.mapExtractorException("FFmpeg gagal memproses edit audio MP3 (exit 1).")
+        assertEquals(GrabOxErrorCode.ERR_FFMPEG_FAIL, editFfmpegId.code)
+        assertTrue(editFfmpegId.userMessage.contains("edit media melalui FFmpeg"))
+
+        val editFfmpegEng = ErrorMapper.mapExtractorException("FFmpeg gagal memproses edit audio MP3.", language = AppLanguage.ENG)
+        assertEquals(GrabOxErrorCode.ERR_FFMPEG_FAIL, editFfmpegEng.code)
+        assertTrue(editFfmpegEng.userMessage.contains("media edit through FFmpeg"))
+    }
+
+    @Test
+    fun `splits active progress status action from percentage and eta without clipping`() {
+        assertEquals(
+            "Memangkas & memproses video MP4" to "98% • 4d",
+            splitStatusActionAndMetric("Memangkas & memproses video MP4 98% • 4d")
+        )
+        assertEquals(
+            "Mengunduh" to "64%",
+            splitStatusActionAndMetric("Mengunduh 64%")
+        )
+        assertEquals(
+            "Menyiapkan unduhan lokal..." to null,
+            splitStatusActionAndMetric("Menyiapkan unduhan lokal...")
+        )
     }
 }

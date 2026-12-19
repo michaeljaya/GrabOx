@@ -177,6 +177,7 @@ import com.grabox.downloader.domain.PlatformSource
 import com.grabox.downloader.domain.PreviewSectionTab
 import com.grabox.downloader.domain.PreviewStreamCandidate
 import com.grabox.downloader.domain.VideoQualityOption
+import com.grabox.downloader.domain.splitStatusActionAndMetric
 import com.grabox.downloader.ui.theme.LocalGrabOxColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -3211,33 +3212,47 @@ private fun CompactJobRow(
                         animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
                         label = "jobDownloadProgress"
                     )
+                    val formattedStatus = strings.formatJobStatusDetail(job)
+                    val (statusAction, statusMetric) = remember(formattedStatus) {
+                        splitStatusActionAndMetric(formattedStatus)
+                    }
+                    val statusColor = if (job.status == JobStatus.DOWNLOADING || job.status == JobStatus.PROCESSING_FFMPEG) {
+                        colors.accentPrimary
+                    } else {
+                        colors.textSecondary
+                    }
+                    Text(
+                        text = "${job.outputFormat.extension.uppercase()} ${strings.formatQualityLabel(job.qualityLabel)}",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "${job.outputFormat.extension.uppercase()} ${strings.formatQualityLabel(job.qualityLabel)}",
-                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                            color = colors.textSecondary,
+                            text = statusAction,
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                            color = statusColor,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
+                            modifier = Modifier.weight(1f)
                         )
-                        Text(
-                            text = "· ${strings.formatJobStatusDetail(job)}",
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontFeatureSettings = "tnum",
-                                fontWeight = FontWeight.Medium
-                            ),
-                            color = if (job.status == JobStatus.DOWNLOADING || job.status == JobStatus.PROCESSING_FFMPEG) {
-                                colors.accentPrimary
-                            } else {
-                                colors.textSecondary
-                            },
-                            maxLines = 1,
-                            softWrap = false
-                        )
+                        if (statusMetric != null) {
+                            Text(
+                                text = statusMetric,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFeatureSettings = "tnum",
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = statusColor,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                     if (isIndeterminate) {
                         LinearProgressIndicator(

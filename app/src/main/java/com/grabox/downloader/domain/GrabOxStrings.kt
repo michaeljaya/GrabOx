@@ -343,6 +343,18 @@ data class GrabOxStrings(
     }
 }
 
+private val STATUS_METRIC_SUFFIX_REGEX = Regex("""^(.+?)\s+(\d+%(?:\s+•\s+.+)?)$""")
+
+/**
+ * Splits a progress detail string like `"Memproses video MP4 98% • 4d"` into its descriptive
+ * action label and trailing numeric metric so the percentage/ETA is never clipped horizontally.
+ */
+fun splitStatusActionAndMetric(statusText: String): Pair<String, String?> {
+    val trimmed = statusText.trim()
+    val match = STATUS_METRIC_SUFFIX_REGEX.find(trimmed) ?: return trimmed to null
+    return match.groupValues[1].trim() to match.groupValues[2].trim()
+}
+
 val IndonesianStrings = GrabOxStrings(
     language = AppLanguage.ID,
     splashLogoDesc = "Logo GrabOx",

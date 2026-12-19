@@ -1116,9 +1116,15 @@ class GrabOxViewModel(
                     ) { pct, stage, detail ->
                         if (!isCurrentWorker()) return@executeDownload
                         updateJob(job.id) {
+                            val clamped = pct.coerceIn(0f, 100f)
+                            val monotonicPct = if (!it.status.isTerminal && !stage.isTerminal) {
+                                maxOf(it.progressPercent, clamped)
+                            } else {
+                                clamped
+                            }
                             it.copy(
                                 status = stage,
-                                progressPercent = pct.coerceIn(0f, 100f),
+                                progressPercent = monotonicPct,
                                 statusDetail = detail
                             )
                         }
@@ -1127,10 +1133,10 @@ class GrabOxViewModel(
                             lastServiceStage = stage
                             lastServiceUpdateMs = now
                             val notifProgress = if (
-                                stage == JobStatus.QUEUED ||
-                                stage == JobStatus.FETCHING_STREAM ||
+                                (stage == JobStatus.QUEUED && pct < 0.5f) ||
+                                (stage == JobStatus.FETCHING_STREAM && pct < 0.5f) ||
                                 (stage == JobStatus.DOWNLOADING && pct < 0.5f) ||
-                                (stage == JobStatus.PROCESSING_FFMPEG && pct < 90.5f)
+                                (stage == JobStatus.PROCESSING_FFMPEG && pct < 0.5f)
                             ) {
                                 -1
                             } else {

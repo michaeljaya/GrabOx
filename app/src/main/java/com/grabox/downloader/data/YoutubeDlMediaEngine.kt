@@ -335,11 +335,18 @@ class YoutubeDlMediaEngine(
                     }
 
                 val str = grabOxStringsFor(activeLanguage)
-                onProgress(0f, JobStatus.DOWNLOADING, "${str.statusDownloadStartPrefix} ${job.platform.displayName}...")
+                var highestProgressPct = 0f
+                val emitProgress: (Float, JobStatus, String) -> Unit = { pct, status, detail ->
+                    val safePct = maxOf(highestProgressPct, pct.coerceIn(0f, 100f))
+                    highestProgressPct = safePct
+                    onProgress(safePct, status, detail)
+                }
+                emitProgress(0f, JobStatus.DOWNLOADING, "${str.statusDownloadStartPrefix} ${job.platform.displayName}...")
                 ensureFfmpegReady()
 
                 val editConfig = job.editConfig?.takeIf { it.isApplied }
                 val useRawAudioForEdit = job.outputFormat == OutputFormat.MP3 && editConfig != null
+                val downloadCeilingPct = if (editConfig != null) 70f else 92f
                 var lastError: Throwable? = null
                 var succeeded = false
 
@@ -356,7 +363,7 @@ class YoutubeDlMediaEngine(
                 )
 
                 try {
-                    runDownloadExecute(stage1Request, job, onProgress)
+                    runDownloadExecute(stage1Request, job, downloadCeilingPct, emitProgress)
                     succeeded = true
                 } catch (e: Throwable) {
                     if (shouldAbortStageAfterError(e, cancelledJobIds.contains(job.id), currentCoroutineContext())) {
@@ -371,7 +378,7 @@ class YoutubeDlMediaEngine(
                     checkNotCancelled(job.id)
                     cachedInfoFile?.delete()
                     cleanWorkDirExcept(workDir)
-                    onProgress(0f, JobStatus.FETCHING_STREAM, grabOxStringsFor(activeLanguage).statusRefreshingStream)
+                    emitProgress(highestProgressPct, JobStatus.FETCHING_STREAM, grabOxStringsFor(activeLanguage).statusRefreshingStream)
                     val stage2Request = buildDownloadRequest(
                         job = job,
                         outTemplate = outTemplate,
@@ -383,7 +390,7 @@ class YoutubeDlMediaEngine(
                         embedThumbnail = job.outputFormat == OutputFormat.MP3 && job.customThumbnailUriString.isNullOrBlank()
                     )
                     try {
-                        runDownloadExecute(stage2Request, job, onProgress)
+                        runDownloadExecute(stage2Request, job, downloadCeilingPct, emitProgress)
                         succeeded = true
                     } catch (e: Throwable) {
                         if (shouldAbortStageAfterError(e, cancelledJobIds.contains(job.id), currentCoroutineContext())) {
@@ -399,8 +406,8 @@ class YoutubeDlMediaEngine(
                     checkNotCancelled(job.id)
                     cleanWorkDirExcept(workDir)
                     val stage3Str = grabOxStringsFor(activeLanguage)
-                    onProgress(
-                        0f,
+                    emitProgress(
+                        highestProgressPct,
                         JobStatus.DOWNLOADING,
                         if (job.outputFormat == OutputFormat.MP3) stage3Str.statusFallbackMp3 else stage3Str.statusFallbackVideo
                     )
@@ -414,7 +421,7 @@ class YoutubeDlMediaEngine(
                         skipFixup = useRawAudioForEdit,
                         embedThumbnail = false
                     )
-                    runDownloadExecute(stage3Request, job, onProgress)
+                    runDownloadExecute(stage3Request, job, downloadCeilingPct, emitProgress)
                     succeeded = true
                 }
 
@@ -441,23 +448,35 @@ class YoutubeDlMediaEngine(
                         outputFormat = job.outputFormat,
                         editConfig = editConfig,
                         audioKbps = job.audioBitrate?.kbps ?: 320,
+                        title = job.title,
+                        artist = job.creator,
+                        embedMp4FastStart = job.customThumbnailUriString.isNullOrBlank(),
+                        editStartPct = maxOf(highestProgressPct, downloadCeilingPct),
                         workDir = workDir,
-                        onProgress = onProgress
+                        onProgress = emitProgress
                     )
                 } else {
                     rawProducedFile
                 }
 
                 checkNotCancelled(job.id)
-                applyCustomMetadataTags(
-                    inputFile = editedFile,
-                    title = job.title,
-                    artist = job.creator,
-                    outputFormat = job.outputFormat,
-                    thumbnailUrl = job.thumbnailUrl,
-                    customThumbnailUriString = job.customThumbnailUriString,
-                    workDir = workDir
-                )
+                val mp4MetadataAlreadyEmbedded = job.outputFormat == OutputFormat.MP4 &&
+                    editConfig != null &&
+                    editedFile != rawProducedFile &&
+                    job.customThumbnailUriString.isNullOrBlank()
+                if (mp4MetadataAlreadyEmbedded) {
+                    editedFile
+                } else {
+                    applyCustomMetadataTags(
+                        inputFile = editedFile,
+                        title = job.title,
+                        artist = job.creator,
+                        outputFormat = job.outputFormat,
+                        thumbnailUrl = job.thumbnailUrl,
+                        customThumbnailUriString = job.customThumbnailUriString,
+                        workDir = workDir
+                    )
+                }
             }.onFailure { err ->
                 if (err is CancellationException) throw err
             }
@@ -505,9 +524,21 @@ class YoutubeDlMediaEngine(
         outputFormat: OutputFormat,
         editConfig: MediaEditConfig,
         audioKbps: Int,
+        title: String,
+        artist: String,
+        embedMp4FastStart: Boolean,
+        editStartPct: Float,
         workDir: File,
         onProgress: (progressPercent: Float, status: JobStatus, detail: String) -> Unit
     ): File {
+        var localHighPct = editStartPct.coerceIn(0f, 99f)
+        val emitEditProgress: (Float, String) -> Unit = { pct, detail ->
+            val safePct = maxOf(localHighPct, pct.coerceIn(localHighPct, 99f))
+            localHighPct = safePct
+            onProgress(safePct, JobStatus.PROCESSING_FFMPEG, detail)
+        }
+        val editSpanTotal = (99f - localHighPct).coerceAtLeast(1f)
+
         ensureFfmpegReady()
         var (ffmpegBin, ldLibPath) = resolveFfmpegEnv()
             ?: throw IOException("Komponen FFmpeg tidak tersedia untuk memproses edit.")
@@ -536,7 +567,8 @@ class YoutubeDlMediaEngine(
                     "Memangkas & memproses audio MP3 ($audioKbps kbps)..."
                 }
                 val expectedOutDurMs = norm.effectiveClipDurationMs(actualDurationMs).takeIf { it > 0L } ?: actualDurationMs
-                onProgress(92f, JobStatus.PROCESSING_FFMPEG, mp3Detail)
+                val stageStartPct = localHighPct
+                emitEditProgress(stageStartPct, mp3Detail)
                 val outMp3 = File(workDir, "edited_${System.currentTimeMillis()}.mp3")
                 val progressCb: (Float, Long?) -> Unit = { frac, etaSec ->
                     val lang = activeLanguage
@@ -545,9 +577,10 @@ class YoutubeDlMediaEngine(
                     } else {
                         "Memangkas & memproses audio MP3"
                     }
-                    val pct = (92f + frac.coerceIn(0f, 1f) * 7f).coerceIn(92f, 99f)
+                    val rawPct = (stageStartPct + frac.coerceIn(0f, 1f) * editSpanTotal).coerceIn(stageStartPct, 99f)
+                    val safePct = maxOf(localHighPct, rawPct)
                     val etaSuffix = etaSec?.takeIf { it > 0L }?.let { " • ${formatCompactEta(it, lang)}" }.orEmpty()
-                    onProgress(pct, JobStatus.PROCESSING_FFMPEG, String.format(Locale.US, "%s %.0f%%%s", base, pct, etaSuffix))
+                    emitEditProgress(safePct, String.format(Locale.US, "%s %.0f%%%s", base, safePct, etaSuffix))
                 }
                 val primaryCmd = buildAudioEditCommand(
                     ffmpegBin = ffmpegBin.absolutePath,
@@ -611,9 +644,12 @@ class YoutubeDlMediaEngine(
                 } else {
                     "Memangkas & memproses video MP4..."
                 }
-                onProgress(92f, JobStatus.PROCESSING_FFMPEG, mp4Detail)
+                val editBasePct = localHighPct
+                emitEditProgress(editBasePct, mp4Detail)
                 var currentFile = inputFile
                 val expectedClipDurMs = norm.effectiveClipDurationMs(actualDurationMs).takeIf { it > 0L } ?: actualDurationMs
+                val willRunAudioFx = needsAudioFx && hasAudioStream(ffmpegBin, ldLibPath, currentFile)
+                val trimSpanPct = if (willRunAudioFx) editSpanTotal * 0.28f else editSpanTotal
                 if (needsTrim) {
                     val trimmedFile = File(workDir, "trim_mp4_${System.currentTimeMillis()}.mp4")
                     val clipDurMs = norm.effectiveClipDurationMs(actualDurationMs)
@@ -622,10 +658,12 @@ class YoutubeDlMediaEngine(
                         inputFile = currentFile,
                         outputFile = trimmedFile,
                         trimStartMs = norm.trimStartMs,
-                        clipDurationMs = clipDurMs
+                        clipDurationMs = clipDurMs,
+                        writeFastStart = !willRunAudioFx && embedMp4FastStart,
+                        title = if (!willRunAudioFx) title else null,
+                        artist = if (!willRunAudioFx) artist else null
                     )
-                    val stageBasePct = 92f
-                    val stageSpanPct = if (needsAudioFx) 3f else 7f
+                    val stageBasePct = editBasePct
                     val trimRes = runCancellableFfmpegCommand(
                         jobId = jobId,
                         cmd = trimCmd,
@@ -639,9 +677,10 @@ class YoutubeDlMediaEngine(
                         } else {
                             "Memangkas & memproses video MP4"
                         }
-                        val pct = (stageBasePct + frac.coerceIn(0f, 1f) * stageSpanPct).coerceIn(92f, 99f)
+                        val rawPct = (stageBasePct + frac.coerceIn(0f, 1f) * trimSpanPct).coerceIn(stageBasePct, 99f)
+                        val safePct = maxOf(localHighPct, rawPct)
                         val etaSuffix = etaSec?.takeIf { it > 0L }?.let { " • ${formatCompactEta(it, lang)}" }.orEmpty()
-                        onProgress(pct, JobStatus.PROCESSING_FFMPEG, String.format(Locale.US, "%s %.0f%%%s", base, pct, etaSuffix))
+                        emitEditProgress(safePct, String.format(Locale.US, "%s %.0f%%%s", base, safePct, etaSuffix))
                     }
                     if (!trimRes.succeeded) {
                         trimmedFile.delete()
@@ -653,15 +692,15 @@ class YoutubeDlMediaEngine(
                     currentFile = trimmedFile
                 }
 
-                if (needsAudioFx && hasAudioStream(ffmpegBin, ldLibPath, currentFile)) {
+                if (willRunAudioFx && hasAudioStream(ffmpegBin, ldLibPath, currentFile)) {
                     checkNotCancelled(jobId)
                     // Probe trimmed output duration so keyframe-snapped end aligns with fade-out
                     val currentDurMs = probeMediaDurationMs(ffmpegBin, ldLibPath, currentFile)
                         .takeIf { it > 0L }
                         ?: norm.effectiveClipDurationMs(actualDurationMs)
                     val fxFile = File(workDir, "fx_mp4_${System.currentTimeMillis()}.mp4")
-                    val stageBasePct = if (needsTrim) 95f else 92f
-                    val stageSpanPct = 99f - stageBasePct
+                    val stageBasePct = maxOf(localHighPct, if (needsTrim) editBasePct + trimSpanPct else editBasePct)
+                    val stageSpanPct = (99f - stageBasePct).coerceAtLeast(1f)
                     val fxProgressCb: (Float, Long?) -> Unit = { frac, etaSec ->
                         val lang = activeLanguage
                         val base = if (lang == AppLanguage.ENG) {
@@ -669,9 +708,10 @@ class YoutubeDlMediaEngine(
                         } else {
                             "Memangkas & memproses video MP4"
                         }
-                        val pct = (stageBasePct + frac.coerceIn(0f, 1f) * stageSpanPct).coerceIn(stageBasePct, 99f)
+                        val rawPct = (stageBasePct + frac.coerceIn(0f, 1f) * stageSpanPct).coerceIn(stageBasePct, 99f)
+                        val safePct = maxOf(localHighPct, rawPct)
                         val etaSuffix = etaSec?.takeIf { it > 0L }?.let { " • ${formatCompactEta(it, lang)}" }.orEmpty()
-                        onProgress(pct, JobStatus.PROCESSING_FFMPEG, String.format(Locale.US, "%s %.0f%%%s", base, pct, etaSuffix))
+                        emitEditProgress(safePct, String.format(Locale.US, "%s %.0f%%%s", base, safePct, etaSuffix))
                     }
                     val fxCmd = buildVideoAudioEffectsCommand(
                         ffmpegBin = ffmpegBin.absolutePath,
@@ -681,7 +721,10 @@ class YoutubeDlMediaEngine(
                         fadeOutSeconds = norm.fadeOutSeconds,
                         volumePercent = norm.volumePercent,
                         clipDurationMs = currentDurMs,
-                        useCompatMode = false
+                        useCompatMode = false,
+                        writeFastStart = embedMp4FastStart,
+                        title = title,
+                        artist = artist
                     )
                     val fxRes = runCancellableFfmpegCommand(
                         jobId = jobId,
@@ -707,7 +750,10 @@ class YoutubeDlMediaEngine(
                             fadeOutSeconds = norm.fadeOutSeconds,
                             volumePercent = norm.volumePercent,
                             clipDurationMs = currentDurMs,
-                            useCompatMode = true
+                            useCompatMode = true,
+                            writeFastStart = embedMp4FastStart,
+                            title = title,
+                            artist = artist
                         )
                         val compatFxRes = runCancellableFfmpegCommand(
                             jobId = jobId,
@@ -790,6 +836,8 @@ class YoutubeDlMediaEngine(
                 val lineBuf = StringBuilder()
                 val startedMs = System.currentTimeMillis()
                 var detectedDurationMs = expectedDurationMs
+                var maxFrac = 0f
+                var smoothedEtaSec = -1.0
                 var lastEmitMs = 0L
                 process.inputStream.bufferedReader().use { reader ->
                     val charBuf = CharArray(256)
@@ -813,18 +861,25 @@ class YoutubeDlMediaEngine(
                                     if (onFfmpegProgress != null && detectedDurationMs > 0L) {
                                         val curTimeMs = parseFfmpegTimeMs(line)
                                         val now = System.currentTimeMillis()
-                                        if (curTimeMs != null && curTimeMs > 0L && (now - lastEmitMs) >= 240L) {
+                                        if (curTimeMs != null && curTimeMs > 0L && (now - lastEmitMs) >= 220L) {
                                             lastEmitMs = now
-                                            val frac = (curTimeMs.toDouble() / detectedDurationMs.toDouble())
+                                            val rawFrac = (curTimeMs.toDouble() / detectedDurationMs.toDouble())
                                                 .toFloat()
                                                 .coerceIn(0f, 1f)
+                                            maxFrac = maxOf(maxFrac, rawFrac)
                                             val elapsedSec = ((now - startedMs) / 1000.0).coerceAtLeast(0.4)
-                                            val etaSec = if (frac >= 0.03f && frac < 0.99f) {
-                                                (((1.0 - frac) / (frac / elapsedSec)).toLong()).coerceIn(1L, 3599L)
+                                            val etaSec = if (maxFrac >= 0.03f && maxFrac < 0.99f) {
+                                                val rawEta = ((1.0 - maxFrac) / (maxFrac / elapsedSec)).coerceIn(1.0, 3599.0)
+                                                smoothedEtaSec = if (smoothedEtaSec <= 0.0) {
+                                                    rawEta
+                                                } else {
+                                                    (0.72 * smoothedEtaSec) + (0.28 * rawEta)
+                                                }
+                                                kotlin.math.round(smoothedEtaSec).toLong().coerceIn(1L, 3599L)
                                             } else {
                                                 null
                                             }
-                                            onFfmpegProgress(frac, etaSec)
+                                            onFfmpegProgress(maxFrac, etaSec)
                                         }
                                     }
                                 }
@@ -966,6 +1021,7 @@ class YoutubeDlMediaEngine(
             val taggedFile = File(workDir, "tagged_${System.currentTimeMillis()}.mp4")
             val cmd = listOf(
                 ffmpegBin.absolutePath,
+                "-nostdin",
                 "-y",
                 "-i", inputFile.absolutePath,
                 "-map", "0",
@@ -1318,7 +1374,8 @@ class YoutubeDlMediaEngine(
                         if (useRelaxedFormat) {
                             "bestaudio[ext=m4a]/bestaudio/best[height<=720]/best"
                         } else if (isEditRawAudio) {
-                            "bestaudio[acodec^=opus]/bestaudio[ext=m4a]/bestaudio/best[height<=720]/best"
+                            // Prefer 44.1 kHz m4a to avoid unnecessary sample-rate conversion when encoding MP3 edits
+                            "bestaudio[ext=m4a]/bestaudio[acodec^=opus]/bestaudio/best[height<=720]/best"
                         } else {
                             "bestaudio/best[height<=720]/best"
                         }
@@ -1370,6 +1427,7 @@ class YoutubeDlMediaEngine(
     private fun runDownloadExecute(
         request: YoutubeDLRequest,
         job: DownloadJob,
+        downloadCeilingPct: Float,
         onProgress: (progressPercent: Float, status: JobStatus, detail: String) -> Unit
     ) {
         val startedMs = System.currentTimeMillis()
@@ -1390,7 +1448,7 @@ class YoutubeDlMediaEngine(
                 val lang = activeLanguage
                 val str = grabOxStringsFor(lang)
                 if (isPostProcessing) {
-                    maxMappedPct = maxOf(maxMappedPct, 91f)
+                    maxMappedPct = maxOf(maxMappedPct, downloadCeilingPct)
                     val detail = when (job.outputFormat) {
                         OutputFormat.MP3 -> if (lang == AppLanguage.ENG) {
                             "Converting MP3 (${job.qualityLabel})..."
@@ -1418,7 +1476,8 @@ class YoutubeDlMediaEngine(
                     val mapped = mapDownloadPassProgress(
                         outputFormat = job.outputFormat,
                         passIndex = passIndex,
-                        rawPercent = progress
+                        rawPercent = progress,
+                        downloadCeilingPercent = downloadCeilingPct
                     )
                     maxMappedPct = maxOf(maxMappedPct, mapped)
 
@@ -2795,15 +2854,25 @@ class YoutubeDlMediaEngine(
         internal fun mapDownloadPassProgress(
             outputFormat: OutputFormat,
             passIndex: Int,
-            rawPercent: Float
+            rawPercent: Float,
+            downloadCeilingPercent: Float = 92f
         ): Float {
             val cleanRaw = rawPercent.coerceIn(0f, 100f)
+            val ceiling = downloadCeilingPercent.coerceIn(10f, 95f)
             return when (outputFormat) {
-                OutputFormat.MP3 -> (cleanRaw * 0.90f).coerceIn(0f, 90f)
-                OutputFormat.MP4 -> if (passIndex <= 0) {
-                    (cleanRaw * 0.85f).coerceIn(0f, 85f)
-                } else {
-                    (85f + cleanRaw * 0.06f).coerceIn(85f, 91f)
+                OutputFormat.MP3 -> {
+                    val mp3Cap = (ceiling - 2f).coerceAtLeast(10f)
+                    (cleanRaw * (mp3Cap / 100f)).coerceIn(0f, mp3Cap)
+                }
+                OutputFormat.MP4 -> {
+                    val mp4Cap = (ceiling - 1f).coerceAtLeast(10f)
+                    val videoCap = (mp4Cap * 0.93f)
+                    val audioSpan = (mp4Cap - videoCap).coerceAtLeast(1f)
+                    if (passIndex <= 0) {
+                        (cleanRaw * (videoCap / 100f)).coerceIn(0f, videoCap)
+                    } else {
+                        (videoCap + cleanRaw * (audioSpan / 100f)).coerceIn(videoCap, mp4Cap)
+                    }
                 }
             }
         }
@@ -2933,7 +3002,7 @@ class YoutubeDlMediaEngine(
                 resetPts = useCompatMode || (needsTrim && norm.trimStartMs > 0L) || norm.fadeInSeconds > 0 || norm.fadeOutSeconds > 0,
                 useCompatMode = useCompatMode
             )
-            val resampleFilter = if (useCompatMode) "aresample=44100" else "aresample=resampler=soxr:osr=44100"
+            val resampleFilter = "aresample=44100"
             add("-af")
             if (filterChain != null) {
                 add("$filterChain,$resampleFilter")
@@ -2944,9 +3013,9 @@ class YoutubeDlMediaEngine(
             add("libmp3lame")
             add("-b:a")
             add("${audioKbps}k")
-            // Use -compression_level 0 for max CBR LAME encoding quality; -q:a 0 overrides -b:a into VBR
+            // Use -compression_level 3 (LAME standard CBR quality) instead of 0 for much faster mobile encoding; never use -q:a 0 (overrides -b:a into VBR)
             add("-compression_level")
-            add("0")
+            add("3")
             add("-ar")
             add("44100")
             add(outputFile.absolutePath)
@@ -2957,7 +3026,10 @@ class YoutubeDlMediaEngine(
             inputFile: File,
             outputFile: File,
             trimStartMs: Long,
-            clipDurationMs: Long
+            clipDurationMs: Long,
+            writeFastStart: Boolean = true,
+            title: String? = null,
+            artist: String? = null
         ): List<String> = buildList {
             add(ffmpegBin)
             add("-nostdin")
@@ -2980,8 +3052,18 @@ class YoutubeDlMediaEngine(
             add("copy")
             add("-avoid_negative_ts")
             add("make_zero")
-            add("-movflags")
-            add("+faststart")
+            if (writeFastStart) {
+                add("-movflags")
+                add("+faststart")
+            }
+            if (!title.isNullOrBlank()) {
+                add("-metadata")
+                add("title=$title")
+            }
+            if (!artist.isNullOrBlank()) {
+                add("-metadata")
+                add("artist=$artist")
+            }
             add(outputFile.absolutePath)
         }
 
@@ -2993,7 +3075,10 @@ class YoutubeDlMediaEngine(
             fadeOutSeconds: Int,
             volumePercent: Int,
             clipDurationMs: Long,
-            useCompatMode: Boolean = false
+            useCompatMode: Boolean = false,
+            writeFastStart: Boolean = true,
+            title: String? = null,
+            artist: String? = null
         ): List<String> = buildList {
             add(ffmpegBin)
             add("-nostdin")
@@ -3030,8 +3115,18 @@ class YoutubeDlMediaEngine(
             add("aac")
             add("-b:a")
             add("256k")
-            add("-movflags")
-            add("+faststart")
+            if (writeFastStart) {
+                add("-movflags")
+                add("+faststart")
+            }
+            if (!title.isNullOrBlank()) {
+                add("-metadata")
+                add("title=$title")
+            }
+            if (!artist.isNullOrBlank()) {
+                add("-metadata")
+                add("artist=$artist")
+            }
             add(outputFile.absolutePath)
         }
 

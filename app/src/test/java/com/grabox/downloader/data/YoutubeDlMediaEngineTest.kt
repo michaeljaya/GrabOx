@@ -426,12 +426,12 @@ class YoutubeDlMediaEngineTest {
         assertTrue(mp3Cmd.contains("libmp3lame"))
         assertTrue(mp3Cmd.contains("320k"))
         assertTrue(mp3Cmd.contains("-compression_level"))
-        assertTrue(mp3Cmd.contains("0"))
+        assertTrue(mp3Cmd.contains("3"))
         assertFalse(mp3Cmd.contains("-q:a"))
         assertTrue(mp3Cmd.contains("44100"))
         assertTrue(mp3Cmd.any { it.contains("asetpts=PTS-STARTPTS") && it.contains("afade=t=in:st=0:d=2.000") })
         assertTrue(mp3Cmd.any { it.contains("afade=t=out:st=17.000:d=3.000") })
-        assertTrue(mp3Cmd.any { it.contains("volume=1.68") && it.contains("alimiter=limit=0.87") && it.contains("aresample=resampler=soxr:osr=44100") })
+        assertTrue(mp3Cmd.any { it.contains("volume=1.68") && it.contains("alimiter=limit=0.87") && it.contains("aresample=44100") && !it.contains("soxr") })
 
         // Verify start=0 fade config resets PTS and preserves exact 256kbps CBR + fallback compat mode
         val fullFadeEdit = MediaEditConfig(
@@ -485,6 +485,16 @@ class YoutubeDlMediaEngineTest {
         assertTrue(trimCmd.contains("make_zero"))
         assertTrue(trimCmd.contains("+faststart"))
 
+        val intermediateTrimCmd = YoutubeDlMediaEngine.buildVideoTrimCopyCommand(
+            ffmpegBin = "/lib/libffmpeg.so",
+            inputFile = mp4In,
+            outputFile = mp4Trim,
+            trimStartMs = 12_000L,
+            clipDurationMs = 18_000L,
+            writeFastStart = false
+        )
+        assertFalse(intermediateTrimCmd.contains("+faststart"))
+
         val fxCmd = YoutubeDlMediaEngine.buildVideoAudioEffectsCommand(
             ffmpegBin = "/lib/libffmpeg.so",
             inputFile = mp4Trim,
@@ -492,8 +502,12 @@ class YoutubeDlMediaEngineTest {
             fadeInSeconds = 1,
             fadeOutSeconds = 2,
             volumePercent = 200,
-            clipDurationMs = 18_000L
+            clipDurationMs = 18_000L,
+            title = "Track",
+            artist = "Artist"
         )
+        assertTrue(fxCmd.contains("title=Track"))
+        assertTrue(fxCmd.contains("artist=Artist"))
         assertTrue(fxCmd.contains("-nostdin"))
         assertTrue(fxCmd.contains("-c:v"))
         assertTrue(fxCmd.contains("copy"))
@@ -601,6 +615,20 @@ class YoutubeDlMediaEngineTest {
 
         val mp3Half = YoutubeDlMediaEngine.mapDownloadPassProgress(OutputFormat.MP3, passIndex = 0, rawPercent = 50f)
         assertEquals(45f, mp3Half, 0.01f)
+
+        val mp3EditFull = YoutubeDlMediaEngine.mapDownloadPassProgress(
+            OutputFormat.MP3, passIndex = 0, rawPercent = 100f, downloadCeilingPercent = 70f
+        )
+        assertEquals(68f, mp3EditFull, 0.01f)
+
+        val mp4EditVEnd = YoutubeDlMediaEngine.mapDownloadPassProgress(
+            OutputFormat.MP4, passIndex = 0, rawPercent = 100f, downloadCeilingPercent = 70f
+        )
+        val mp4EditAEnd = YoutubeDlMediaEngine.mapDownloadPassProgress(
+            OutputFormat.MP4, passIndex = 1, rawPercent = 100f, downloadCeilingPercent = 70f
+        )
+        assertTrue("Expected MP4 edit audio end ($mp4EditAEnd) >= video end ($mp4EditVEnd)", mp4EditAEnd >= mp4EditVEnd)
+        assertEquals(69f, mp4EditAEnd, 0.01f)
     }
 
     @Test

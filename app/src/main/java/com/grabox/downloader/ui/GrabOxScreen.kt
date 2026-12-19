@@ -3202,10 +3202,10 @@ private fun CompactJobRow(
 
             when {
                 !job.status.isTerminal -> {
-                    val isIndeterminate = job.status == JobStatus.QUEUED ||
-                        job.status == JobStatus.FETCHING_STREAM ||
+                    val isIndeterminate = (job.status == JobStatus.QUEUED && job.progressPercent < 0.5f) ||
+                        (job.status == JobStatus.FETCHING_STREAM && job.progressPercent < 0.5f) ||
                         (job.status == JobStatus.DOWNLOADING && job.progressPercent < 0.5f) ||
-                        (job.status == JobStatus.PROCESSING_FFMPEG && job.progressPercent < 90.5f)
+                        (job.status == JobStatus.PROCESSING_FFMPEG && job.progressPercent < 0.5f)
                     val targetFraction = (job.progressPercent / 100f).coerceIn(0f, 1f)
                     val animatedProgress by animateFloatAsState(
                         targetValue = if (isIndeterminate) 0f else targetFraction.coerceAtLeast(0.02f),

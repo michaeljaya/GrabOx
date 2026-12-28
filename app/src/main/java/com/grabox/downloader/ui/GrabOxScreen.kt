@@ -46,6 +46,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -113,6 +115,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -134,7 +137,7 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -176,6 +179,7 @@ import com.grabox.downloader.domain.OutputFormat
 import com.grabox.downloader.domain.PlatformSource
 import com.grabox.downloader.domain.PreviewSectionTab
 import com.grabox.downloader.domain.PreviewStreamCandidate
+import com.grabox.downloader.domain.ReleaseNoteBlock
 import com.grabox.downloader.domain.VideoQualityOption
 import com.grabox.downloader.domain.splitStatusActionAndMetric
 import com.grabox.downloader.ui.theme.LocalGrabOxColors
@@ -231,13 +235,16 @@ fun GrabOxScreen(
     onSelectLanguage: (AppLanguage) -> Unit,
     onUpdateEngine: () -> Unit,
     onRefreshUpdateStatus: () -> Unit,
+    onRequestReleaseNotes: () -> Unit = {},
     onDismissBanner: () -> Unit,
     onRefreshPreviewStream: ((Boolean) -> Unit) -> Unit = { onFinished -> onFinished(false) }
 ) {
     val colors = LocalGrabOxColors.current
     val strings = LocalAppStrings.current
-    var showInfoSheet by remember { mutableStateOf(false) }
-    var selectedJobDetail by remember { mutableStateOf<DownloadJob?>(null) }
+    var showInfoSheet by rememberSaveable { mutableStateOf(false) }
+    var showReleaseNotesSheet by rememberSaveable { mutableStateOf(false) }
+    var selectedJobDetailId by rememberSaveable { mutableStateOf<String?>(null) }
+    val selectedJobDetail = selectedJobDetailId?.let { id -> state.jobs.firstOrNull { it.id == id } }
     var latestBannerNotice by remember { mutableStateOf(state.bannerNotice) }
     var latestBannerUpdating by remember { mutableStateOf(state.isUpdatingEngine) }
     if (state.bannerNotice != null) {
@@ -254,8 +261,12 @@ fun GrabOxScreen(
         }
     }
 
-    BackHandler(enabled = selectedJobDetail != null) {
-        selectedJobDetail = null
+    BackHandler(enabled = selectedJobDetail != null || showReleaseNotesSheet) {
+        if (showReleaseNotesSheet) {
+            showReleaseNotesSheet = false
+        } else {
+            selectedJobDetailId = null
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -474,7 +485,7 @@ fun GrabOxScreen(
                                 onRemoveJob = onRemoveJob,
                                 onClearHistory = onClearHistory,
                                 onOpenMedia = latestOnOpenMedia,
-                                onInspectJob = { selectedJobDetail = it }
+                                onInspectJob = { selectedJobDetailId = it.id }
                             )
                         }
                     }
@@ -518,7 +529,15 @@ fun GrabOxScreen(
                         downloadsCardSlot()
                     }
 
-                    Spacer(modifier = Modifier.height(if (imeBottomPx > 0) 200.dp else 16.dp))
+                    val imeSpacerHeight by animateDpAsState(
+                        targetValue = if (imeBottomPx > 0) 72.dp else 16.dp,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow
+                        ),
+                        label = "imeSpacerHeight"
+                    )
+                    Spacer(modifier = Modifier.height(imeSpacerHeight))
                 }
                 }
                 }
@@ -556,15 +575,24 @@ fun GrabOxScreen(
 
         DownloadJobDetailOverlay(
             job = selectedJobDetail,
-            onDismiss = { selectedJobDetail = null },
+            onDismiss = { selectedJobDetailId = null },
             onOpenMedia = { job ->
-                selectedJobDetail = null
+                selectedJobDetailId = null
                 onOpenMedia(job)
             },
             onRetryJob = { job ->
-                selectedJobDetail = null
+                selectedJobDetailId = null
                 onRetryJob(job.id)
             }
+        )
+
+        ReleaseNotesOverlay(
+            visible = showReleaseNotesSheet,
+            latestRelease = state.latestReleaseInfo,
+            updateInfo = state.appUpdateInfo,
+            isLoading = state.isLoadingReleaseNotes,
+            language = state.language,
+            onDismiss = { showReleaseNotesSheet = false }
         )
     }
 
@@ -818,20 +846,56 @@ fun GrabOxScreen(
                     }
                 }
 
-                val uriHandler = LocalUriHandler.current
-                TactileTintedButton(
-                    label = strings.appReleasesButton,
-                    iconRes = R.drawable.ic_open_external,
-                    showBadgeDot = updateInfo != null,
-                    onClick = {
-                        val targetUri = AppReleaseChecker.sanitizeReleasePageUrl(updateInfo?.releaseUrl)
-                        showInfoSheet = false
-                        runCatching {
-                            uriHandler.openUri(targetUri)
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
+                val releaseInteractionSource = remember { MutableInteractionSource() }
+                val releasePressed by releaseInteractionSource.collectIsPressedAsState()
+                val releaseScale by animateFloatAsState(
+                    targetValue = if (releasePressed) 0.97f else 1f,
+                    animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMedium),
+                    label = "releaseScale"
                 )
+                val releaseContainerColor = if (updateInfo != null) colors.errorContainer else colors.accentTint
+                val releaseContentColor = if (updateInfo != null) colors.onError else colors.onAccentTint
+                val releaseButtonLabel = if (updateInfo != null) {
+                    strings.viewReleaseDetailsButton
+                } else {
+                    strings.appReleasesButton
+                }
+                Button(
+                    onClick = {
+                        showInfoSheet = false
+                        showReleaseNotesSheet = true
+                        onRequestReleaseNotes()
+                    },
+                    interactionSource = releaseInteractionSource,
+                    shape = CircleShape,
+                    elevation = null,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = releaseContainerColor,
+                        contentColor = releaseContentColor
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 50.dp)
+                        .graphicsLayer {
+                            scaleX = releaseScale
+                            scaleY = releaseScale
+                        }
+                ) {
+                    Text(
+                        text = releaseButtonLabel,
+                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (updateInfo != null) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .background(colors.errorPrimary, CircleShape)
+                        )
+                    }
+                }
                 TactilePrimaryButton(
                     label = if (state.isUpdatingEngine) strings.checkingUpdatesButton else strings.checkUpdatesButton,
                     enabled = !state.isUpdatingEngine,
@@ -1142,7 +1206,9 @@ private fun UrlInputCard(
 ) {
     val colors = LocalGrabOxColors.current
     val strings = LocalAppStrings.current
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
+    val clipboardScope = rememberCoroutineScope()
+    val urlContext = LocalContext.current
     val focusManager = LocalFocusManager.current
     val urlFocusRequester = remember { FocusRequester() }
     var isUrlExpanded by remember { mutableStateOf(true) }
@@ -1278,11 +1344,20 @@ private fun UrlInputCard(
                     label = strings.pasteLabel,
                     iconRes = R.drawable.ic_paste,
                     onClick = {
-                        val text = runCatching { clipboard.getText()?.text?.trim().orEmpty() }.getOrDefault("")
-                        if (text.isNotEmpty()) {
-                            isUrlExpanded = true
-                            onUrlFieldChange(TextFieldValue(text, TextRange(text.length)))
-                            focusManager.clearFocus()
+                        clipboardScope.launch {
+                            val text = runCatching {
+                                val clip = clipboard.getClipEntry()?.clipData
+                                if (clip != null && clip.itemCount > 0) {
+                                    clip.getItemAt(0).coerceToText(urlContext)?.toString()?.trim().orEmpty()
+                                } else {
+                                    ""
+                                }
+                            }.getOrDefault("")
+                            if (text.isNotEmpty()) {
+                                isUrlExpanded = true
+                                onUrlFieldChange(TextFieldValue(text, TextRange(text.length)))
+                                focusManager.clearFocus()
+                            }
                         }
                     },
                     modifier = Modifier.weight(0.42f)
@@ -1346,7 +1421,15 @@ private fun PreviewStateContainer(
             }
         },
         transitionSpec = {
-            fadeIn(tween(220)) togetherWith fadeOut(tween(180))
+            (fadeIn(tween(220, easing = FastOutSlowInEasing)) togetherWith fadeOut(tween(170, easing = FastOutSlowInEasing)))
+                .using(
+                    SizeTransform(clip = false) { _, _ ->
+                        spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMediumLow
+                        )
+                    }
+                )
         },
         label = "previewStateTransition"
     ) { target ->
@@ -1525,13 +1608,15 @@ private fun ErrorPreviewCard(
     val colors = LocalGrabOxColors.current
     val strings = LocalAppStrings.current
     val isUrlGuide = code == GrabOxErrorCode.ERR_URL_INVALID
-    val badgeBg = if (isUrlGuide) colors.accentTint else colors.errorContainer
-    val badgeTint = if (isUrlGuide) colors.onAccentTint else colors.onError
+    val isUnsupported = code == GrabOxErrorCode.ERR_TIKTOK_PHOTO_UNSUPPORTED ||
+        code == GrabOxErrorCode.ERR_IG_STORIES_UNSUPPORTED
+    val isInfoStyle = isUrlGuide || isUnsupported
+    val badgeBg = if (isInfoStyle) colors.accentTint else colors.errorContainer
+    val badgeTint = if (isInfoStyle) colors.onAccentTint else colors.onError
 
     Surface(
         color = colors.surface,
         shape = RoundedCornerShape(20.dp),
-        border = BorderStroke(1.dp, colors.divider),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -1550,8 +1635,8 @@ private fun ErrorPreviewCard(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = if (isUrlGuide) Icons.Rounded.Info else Icons.Rounded.Warning,
-                        contentDescription = if (isUrlGuide) strings.linkGuideIconDesc else strings.errorIconDesc,
+                        imageVector = if (isInfoStyle) Icons.Rounded.Info else Icons.Rounded.Warning,
+                        contentDescription = if (isInfoStyle) strings.linkGuideIconDesc else strings.errorIconDesc,
                         tint = badgeTint,
                         modifier = Modifier.size(20.dp)
                     )
@@ -1561,7 +1646,11 @@ private fun ErrorPreviewCard(
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
-                        text = if (isUrlGuide) strings.unrecognizedLinkTitle else strings.failedLoadMediaTitle,
+                        text = when {
+                            isUrlGuide -> strings.unrecognizedLinkTitle
+                            isUnsupported -> strings.unsupportedContentTitle
+                            else -> strings.failedLoadMediaTitle
+                        },
                         style = MaterialTheme.typography.titleMedium,
                         color = colors.textPrimary
                     )
@@ -1577,22 +1666,37 @@ private fun ErrorPreviewCard(
                 }
             }
 
-            if (isUrlGuide) {
-                TactileTintedButton(
-                    label = strings.clearLinkButton,
+            if (isInfoStyle) {
+                Button(
                     onClick = onClear,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                    shape = CircleShape,
+                    elevation = null,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.surfaceMuted,
+                        contentColor = colors.textPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                ) {
+                    Text(
+                        text = strings.clearLinkButton,
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
             } else {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    OutlinedButton(
+                    Button(
                         onClick = onClear,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, colors.divider),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.textPrimary),
+                        shape = CircleShape,
+                        elevation = null,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.surfaceMuted,
+                            contentColor = colors.textPrimary
+                        ),
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp)
@@ -1604,7 +1708,7 @@ private fun ErrorPreviewCard(
                     }
                     Button(
                         onClick = onRetry,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = CircleShape,
                         elevation = null,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colors.accentPrimary,
@@ -1738,7 +1842,7 @@ private fun ReadyPreviewCard(
     val targetCandidates = when (activeEditTarget) {
         OutputFormat.MP3 -> activeAudioCandidates.ifEmpty { activeVideoCandidates }
         OutputFormat.MP4 -> activeVideoCandidates.ifEmpty { activeAudioCandidates }
-        null -> emptyList()
+        OutputFormat.JPG, null -> emptyList()
     }
     val previewSessionKey = "${preview.canonicalUrl}|${preview.selectedClipIndex}"
     val totalDurationMs = state.activeDurationMs()
@@ -1784,6 +1888,112 @@ private fun ReadyPreviewCard(
                 ),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            if (preview.isImageOnly) {
+                val thumbContext = LocalContext.current
+                val photoUrl = preview.imageDownloadUrl ?: displayThumb
+                if (!photoUrl.isNullOrBlank()) {
+                    var photoLoadFailed by remember(photoUrl) { mutableStateOf(false) }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 180.dp, max = 320.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(colors.surfaceMuted),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (photoLoadFailed) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(16.dp)
+                            ) {
+                                Icon(
+                                    painter = painterResource(id = R.drawable.ic_gallery),
+                                    contentDescription = null,
+                                    tint = colors.textSecondary,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                                Text(
+                                    text = strings.photoPreviewUnavailable,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        } else {
+                            AsyncImage(
+                                model = ImageRequest.Builder(thumbContext)
+                                    .data(photoUrl)
+                                    .crossfade(220)
+                                    .build(),
+                                contentDescription = "${strings.thumbnailDescPrefix} $displayTitle",
+                                contentScale = ContentScale.Fit,
+                                onError = { photoLoadFailed = true },
+                                onSuccess = { photoLoadFailed = false },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(
+                        text = "${preview.platform.displayName} · ${strings.photoBadgeLabel}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.accentPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = displayTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.textPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (preview.creator.isNotBlank()) {
+                        Text(
+                            text = preview.creator,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                val defaultPhotoBase = remember(displayTitle) {
+                    FilenameSanitizer.sanitizeBaseName(displayTitle)
+                }
+                val previewPhotoFile = FilenameSanitizer.buildTargetFileName(
+                    customName = customFileName.text,
+                    originalTitle = displayTitle,
+                    qualityTag = "photo",
+                    extension = OutputFormat.JPG.extension
+                )
+                MetadataInputField(
+                    label = strings.fileNameLabel,
+                    value = customFileName,
+                    placeholder = strings.fileNamePlaceholder,
+                    isModified = customFileName.text != defaultPhotoBase,
+                    clearContentDescription = strings.clearFileNameDesc,
+                    caption = "${strings.savedAsPrefix} $previewPhotoFile",
+                    imeAction = ImeAction.Done,
+                    onValueChange = onCustomFileNameChange,
+                    onClear = onClearCustomFileName,
+                    onReset = onResetCustomFileName,
+                    onDone = { focusManager.clearFocus() }
+                )
+                TactilePrimaryButton(
+                    label = strings.downloadPhotoLabel,
+                    enabled = !photoUrl.isNullOrBlank(),
+                    onClick = {
+                        focusManager.clearFocus()
+                        onStartDownload()
+                    },
+                    iconRes = R.drawable.ic_download,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                return@Column
+            }
+
             if (activeThumbnailModel != null || isEditingMediaPreview) {
                 val thumbContext = LocalContext.current
                 AnimatedContent(
@@ -2242,6 +2452,7 @@ private fun ReadyPreviewCard(
                     val baseQualityTag = when (state.selectedFormat) {
                         OutputFormat.MP3 -> "${state.selectedAudioBitrate.kbps}kbps"
                         OutputFormat.MP4 -> state.selectedVideoQuality?.label?.replace(" ", "_") ?: "video"
+                        OutputFormat.JPG -> "photo"
                     }
                     val selectedQualityTag = if (appliedEditForFormat != null) {
                         "${baseQualityTag}_edit"
@@ -2294,6 +2505,7 @@ private fun ReadyPreviewCard(
                             val suffix = if (appliedEditForFormat != null) " ${strings.editSuffix}" else ""
                             "${strings.downloadMp4Prefix} · $resText$suffix"
                         }
+                        OutputFormat.JPG -> strings.downloadPhotoLabel
                     }
 
                     TactilePrimaryButton(
@@ -3178,7 +3390,11 @@ private fun CompactJobRow(
                 )
                 else -> Icon(
                     painter = painterResource(
-                        id = if (job.outputFormat == OutputFormat.MP3) R.drawable.ic_audio else R.drawable.ic_video
+                        id = when (job.outputFormat) {
+                            OutputFormat.MP3 -> R.drawable.ic_audio
+                            OutputFormat.MP4 -> R.drawable.ic_video
+                            OutputFormat.JPG -> R.drawable.ic_gallery
+                        }
                     ),
                     contentDescription = job.outputFormat.extension,
                     tint = badgeTint,
@@ -3386,7 +3602,311 @@ private fun CompactJobRow(
     }
 }
 
-@OptIn(ExperimentalAnimationApi::class)
+@OptIn(ExperimentalAnimationApi::class, ExperimentalLayoutApi::class)
+@Composable
+private fun ReleaseNotesOverlay(
+    visible: Boolean,
+    latestRelease: com.grabox.downloader.domain.LatestReleaseInfo?,
+    updateInfo: com.grabox.downloader.domain.AppUpdateInfo?,
+    isLoading: Boolean,
+    language: AppLanguage,
+    onDismiss: () -> Unit
+) {
+    val colors = LocalGrabOxColors.current
+    val strings = LocalAppStrings.current
+    val uriHandler = LocalUriHandler.current
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(200, easing = FastOutSlowInEasing)),
+        exit = fadeOut(tween(170, easing = FastOutSlowInEasing))
+    ) {
+        val displayTag = latestRelease?.tagName ?: updateInfo?.tagName
+        val isNewer = updateInfo != null || (latestRelease?.isNewerThanCurrent == true && latestRelease.hasApkAsset)
+        val targetGitHubUrl = AppReleaseChecker.sanitizeReleasePageUrl(
+            latestRelease?.releaseUrl ?: updateInfo?.releaseUrl
+        )
+        val formattedDate = remember(latestRelease?.publishedAt, language) {
+            AppReleaseChecker.formatReleaseDate(latestRelease?.publishedAt, language)
+        }
+        val parsedBlocks = remember(latestRelease?.releaseNotes, updateInfo?.releaseNotes) {
+            val raw = latestRelease?.releaseNotes?.takeIf { it.isNotBlank() }
+                ?: updateInfo?.releaseNotes.orEmpty()
+            AppReleaseChecker.parseReleaseNotes(raw)
+        }
+
+        val scrimInteraction = remember { MutableInteractionSource() }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.52f))
+                .clickable(
+                    interactionSource = scrimInteraction,
+                    indication = null,
+                    onClick = onDismiss
+                )
+                .padding(horizontal = 24.dp, vertical = 24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            val cardInteraction = remember { MutableInteractionSource() }
+            Surface(
+                color = colors.surface,
+                shape = RoundedCornerShape(24.dp),
+                shadowElevation = 12.dp,
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+                    .animateEnterExit(
+                        enter = scaleIn(
+                            initialScale = 0.92f,
+                            animationSpec = spring(
+                                dampingRatio = 0.84f,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        ) + fadeIn(tween(190)),
+                        exit = scaleOut(
+                            targetScale = 0.94f,
+                            animationSpec = tween(160)
+                        ) + fadeOut(tween(140))
+                    )
+                    .clickable(
+                        interactionSource = cardInteraction,
+                        indication = null,
+                        onClick = {}
+                    )
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = strings.releaseNotesTitle,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textPrimary
+                                )
+                                if (!displayTag.isNullOrBlank()) {
+                                    Surface(
+                                        color = if (isNewer) colors.errorPrimary else colors.accentTint,
+                                        shape = CircleShape
+                                    ) {
+                                        Text(
+                                            text = displayTag,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = FontWeight.Bold,
+                                                fontFeatureSettings = "tnum"
+                                            ),
+                                            color = if (isNewer) Color.White else colors.onAccentTint,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            if (!formattedDate.isNullOrBlank()) {
+                                Text(
+                                    text = formattedDate,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                    color = colors.textSecondary
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .offset(x = 6.dp, y = (-6).dp)
+                                .clip(CircleShape)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.surfaceMuted),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = strings.closeButton,
+                                    tint = colors.textSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        color = colors.surfaceMuted,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp, max = 320.dp)
+                    ) {
+                        when {
+                            isLoading && parsedBlocks.isEmpty() -> {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 20.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = colors.accentPrimary,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = strings.releaseNotesLoading,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.textSecondary
+                                    )
+                                }
+                            }
+                            parsedBlocks.isNotEmpty() -> {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    parsedBlocks.forEach { block ->
+                                        when (block) {
+                                            is ReleaseNoteBlock.Heading -> {
+                                                Text(
+                                                    text = block.text,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = colors.textPrimary,
+                                                    modifier = Modifier.padding(top = 2.dp)
+                                                )
+                                            }
+                                            is ReleaseNoteBlock.Bullet -> {
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.Top
+                                                ) {
+                                                    Text(
+                                                        text = "•",
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = colors.accentPrimary
+                                                    )
+                                                    Text(
+                                                        text = block.text,
+                                                        style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
+                                                        color = colors.textPrimary,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                }
+                                            }
+                                            is ReleaseNoteBlock.Paragraph -> {
+                                                Text(
+                                                    text = block.text,
+                                                    style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
+                                                    color = colors.textSecondary
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            latestRelease != null -> {
+                                Text(
+                                    text = strings.releaseNotesEmpty,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary,
+                                    modifier = Modifier.padding(14.dp)
+                                )
+                            }
+                            else -> {
+                                Text(
+                                    text = strings.releaseNotesError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.textSecondary,
+                                    modifier = Modifier.padding(14.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(14.dp),
+                            elevation = null,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.surfaceMuted,
+                                contentColor = colors.textPrimary
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 46.dp)
+                        ) {
+                            Text(
+                                text = strings.closeButton,
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                onDismiss()
+                                runCatching { uriHandler.openUri(targetGitHubUrl) }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            elevation = null,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accentPrimary,
+                                contentColor = colors.onAccent
+                            ),
+                            modifier = Modifier
+                                .weight(1.25f)
+                                .heightIn(min = 46.dp)
+                        ) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_open_external),
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isNewer) strings.downloadOnGitHubButton else strings.openOnGitHubButton,
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun DownloadJobDetailOverlay(
     job: DownloadJob?,
@@ -3505,6 +4025,7 @@ private fun DownloadJobDetailOverlay(
                         val tag = when (current.outputFormat) {
                             OutputFormat.MP3 -> "${current.audioBitrate?.kbps ?: 320}kbps"
                             OutputFormat.MP4 -> current.videoQuality?.label?.replace(" ", "_") ?: "video"
+                            OutputFormat.JPG -> "photo"
                         }
                         FilenameSanitizer.buildDownloadFileName(
                             title = current.title,
@@ -3517,6 +4038,7 @@ private fun DownloadJobDetailOverlay(
                     val locationText = current.outputDisplayLocation ?: when (current.outputFormat) {
                         OutputFormat.MP3 -> "Music/GrabOx/$defaultFile"
                         OutputFormat.MP4 -> "Movies/GrabOx/$defaultFile"
+                        OutputFormat.JPG -> "Pictures/GrabOx/$defaultFile"
                     }
 
                     Surface(

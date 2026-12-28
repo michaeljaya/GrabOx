@@ -292,10 +292,21 @@ object UrlValidator {
         return when {
             tiktokHandleRegex.matches(first) &&
                 segments.size >= 3 &&
-                segments[1].lowercase() in setOf("video", "photo") &&
+                segments[1].lowercase() == "photo" &&
+                safeIdRegex.matches(segments[2]) -> {
+                val en = language == AppLanguage.ENG
+                UrlValidationResult.Invalid(
+                    GrabOxErrorCode.ERR_TIKTOK_PHOTO_UNSUPPORTED,
+                    if (en) "TikTok photo slideshows are not supported because TikTok restricts direct access to original images without login."
+                    else "Slide foto TikTok belum didukung karena TikTok membatasi akses gambar asli tanpa login."
+                )
+            }
+            tiktokHandleRegex.matches(first) &&
+                segments.size >= 3 &&
+                segments[1].lowercase() == "video" &&
                 safeIdRegex.matches(segments[2]) -> {
                 UrlValidationResult.Valid(
-                    canonicalUrl = "https://www.tiktok.com/$first/${segments[1].lowercase()}/${segments[2]}",
+                    canonicalUrl = "https://www.tiktok.com/$first/video/${segments[2]}",
                     platform = PlatformSource.TIKTOK
                 )
             }
@@ -414,6 +425,14 @@ object UrlValidator {
                     return invalidFacebookPath(language)
                 }
             }
+            first in setOf("photo", "photo.php") -> {
+                val fbid = parseQueryParam(rawQuery, "fbid")
+                if (fbid != null && safeIdRegex.matches(fbid)) {
+                    "https://www.facebook.com/photo/?fbid=$fbid"
+                } else {
+                    return invalidFacebookPath(language)
+                }
+            }
             first == "videos" && segments.size >= 2 && safeIdRegex.matches(segments.last()) -> {
                 "https://www.facebook.com/watch/?v=${segments.last()}"
             }
@@ -456,8 +475,8 @@ object UrlValidator {
         if (segments.size < 2 || segments[0].lowercase() != "pin") {
             return UrlValidationResult.Invalid(
                 GrabOxErrorCode.ERR_URL_INVALID,
-                if (en) "Pinterest link must point directly to a video pin (/pin/...)."
-                else "Tautan Pinterest harus mengarah langsung ke pin video (/pin/...)."
+                if (en) "Pinterest link must point directly to a pin (/pin/...)."
+                else "Tautan Pinterest harus mengarah langsung ke pin (/pin/...)."
             )
         }
         val rawSeg = segments[1]

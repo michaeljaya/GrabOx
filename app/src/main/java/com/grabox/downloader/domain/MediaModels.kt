@@ -16,7 +16,8 @@ enum class PlatformSource(val displayName: String) {
 
 enum class OutputFormat(val extension: String, val mimeType: String, val label: String) {
     MP3("mp3", "audio/mpeg", "Audio MP3"),
-    MP4("mp4", "video/mp4", "Video MP4")
+    MP4("mp4", "video/mp4", "Video MP4"),
+    JPG("jpg", "image/jpeg", "Foto JPG")
 }
 
 enum class PreviewSectionTab(val label: String) {
@@ -229,7 +230,9 @@ data class MediaPreview(
     val companionAudioUrl: String? = null,
     val previewHeaders: Map<String, String> = emptyMap(),
     val audioPreviewCandidates: List<PreviewStreamCandidate> = emptyList(),
-    val videoPreviewCandidates: List<PreviewStreamCandidate> = emptyList()
+    val videoPreviewCandidates: List<PreviewStreamCandidate> = emptyList(),
+    val isImageOnly: Boolean = false,
+    val imageDownloadUrl: String? = null
 ) {
     val isCarousel: Boolean get() = carouselClips.size > 1
 }
@@ -252,6 +255,7 @@ enum class GrabOxErrorCode {
     ERR_DRM_PROTECTED,
     ERR_IG_IMAGE_ONLY,
     ERR_IG_STORIES_UNSUPPORTED,
+    ERR_TIKTOK_PHOTO_UNSUPPORTED,
     ERR_RATE_LIMIT,
     ERR_FFMPEG_FAIL,
     ERR_STORAGE_LOW,
@@ -284,5 +288,6 @@ data class DownloadJob(
     val errorMessage: String? = null,
     val createdAtMillis: Long = System.currentTimeMillis(),
     val completedAtMillis: Long? = null,
-    val targetFileName: String? = null
+    val targetFileName: String? = null,
+    val imageDownloadUrl: String? = null
 )

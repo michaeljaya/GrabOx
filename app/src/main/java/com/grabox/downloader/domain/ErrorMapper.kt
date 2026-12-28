@@ -39,6 +39,12 @@ object ErrorMapper {
                 if (en) "The source platform is temporarily rate-limiting requests. Try again in a few minutes."
                 else "Platform sumber membatasi permintaan sementara waktu. Coba lagi beberapa menit lagi."
             )
+            "tiktok_photo_unsupported" in lower ||
+                ("unsupported url" in lower && "tiktok.com" in lower && "/photo/" in lower) -> MappedError(
+                GrabOxErrorCode.ERR_TIKTOK_PHOTO_UNSUPPORTED,
+                if (en) "TikTok photo slideshows are not supported because TikTok restricts direct access to original images without login."
+                else "Slide foto TikTok belum didukung karena TikTok membatasi akses gambar asli tanpa login."
+            )
             "no video formats found" in lower || "there is no video in this post" in lower ||
                 "no video could be found" in lower -> MappedError(
                 GrabOxErrorCode.ERR_IG_IMAGE_ONLY,
@@ -78,6 +84,11 @@ object ErrorMapper {
                 GrabOxErrorCode.ERR_RATE_LIMIT,
                 if (en) "Stream access was temporarily denied by the source server (403). Tap Try Again."
                 else "Akses stream ditolak sementara oleh server sumber (403). Ketuk Coba Lagi."
+            )
+            "cannot link executable" in lower || "em_aarch64" in lower || "em_x86_64" in lower -> MappedError(
+                GrabOxErrorCode.ERR_UNKNOWN,
+                if (en) "Local media module is incompatible with this device architecture. Install the matching APK variant."
+                else "Modul media lokal tidak kompatibel dengan arsitektur perangkat ini. Pasang varian APK yang sesuai."
             )
             "requested format is not available" in lower -> MappedError(
                 GrabOxErrorCode.ERR_FFMPEG_FAIL,

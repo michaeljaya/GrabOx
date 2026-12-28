@@ -80,10 +80,14 @@ class UrlValidatorTest {
     }
 
     @Test
-    fun `rejects instagram stories with specific error`() {
+    fun `rejects instagram stories and tiktok photo slideshows with specific errors`() {
         val result = UrlValidator.validateAndNormalize("https://www.instagram.com/stories/creator/33445566/")
         assertTrue(result is UrlValidationResult.Invalid)
         assertEquals(GrabOxErrorCode.ERR_IG_STORIES_UNSUPPORTED, (result as UrlValidationResult.Invalid).code)
+
+        val ttPhoto = UrlValidator.validateAndNormalize("https://www.tiktok.com/@burberry/photo/7475761007382629634")
+        assertTrue(ttPhoto is UrlValidationResult.Invalid)
+        assertEquals(GrabOxErrorCode.ERR_TIKTOK_PHOTO_UNSUPPORTED, (ttPhoto as UrlValidationResult.Invalid).code)
     }
 
     @Test
@@ -136,6 +140,14 @@ class UrlValidatorTest {
         assertEquals(
             UrlValidationResult.Valid("https://fb.watch/abc123XYZ/", PlatformSource.FACEBOOK),
             UrlValidator.validateAndNormalize("https://fb.watch/abc123XYZ/?mibextid=123")
+        )
+        assertEquals(
+            UrlValidationResult.Valid("https://www.facebook.com/photo/?fbid=10150123456789012", PlatformSource.FACEBOOK),
+            UrlValidator.validateAndNormalize("https://www.facebook.com/photo/?fbid=10150123456789012&set=a.123")
+        )
+        assertEquals(
+            UrlValidationResult.Valid("https://www.facebook.com/photo/?fbid=10150123456789012", PlatformSource.FACEBOOK),
+            UrlValidator.validateAndNormalize("https://m.facebook.com/photo.php?fbid=10150123456789012")
         )
         assertEquals(
             UrlValidationResult.Valid("https://www.pinterest.com/pin/664281013778109217/", PlatformSource.PINTEREST),

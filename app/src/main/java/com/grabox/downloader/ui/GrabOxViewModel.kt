@@ -20,6 +20,7 @@ import com.grabox.downloader.data.MediaStoreSaver
 import com.grabox.downloader.domain.AppLanguage
 import com.grabox.downloader.domain.AppReleaseChecker
 import com.grabox.downloader.domain.AppUpdateInfo
+import com.grabox.downloader.domain.LatestReleaseInfo
 import com.grabox.downloader.domain.AudioBitrate
 import com.grabox.downloader.domain.DownloadJob
 import com.grabox.downloader.domain.EngineBannerNotice
@@ -101,7 +102,9 @@ data class GrabOxUiState(
     val bannerNotice: EngineBannerNotice? = null,
     val extractorVersion: String? = null,
     val engineStatus: EngineStatusInfo = EngineStatusInfo(),
-    val appUpdateInfo: AppUpdateInfo? = null
+    val appUpdateInfo: AppUpdateInfo? = null,
+    val latestReleaseInfo: LatestReleaseInfo? = null,
+    val isLoadingReleaseNotes: Boolean = false
 )
 
 class GrabOxViewModel(
@@ -349,13 +352,14 @@ class GrabOxViewModel(
                             )
                             val initialDurationSecs = preview.carouselClips.firstOrNull()?.durationSeconds
                                 ?: preview.durationSeconds
+                            val initialFormat = if (preview.isImageOnly) OutputFormat.JPG else OutputFormat.MP3
                             _uiState.update {
                                 it.copy(
                                     extractorVersion = latestVersion ?: it.extractorVersion,
                                     previewState = PreviewPanelState.Ready(
                                         preview = preview,
                                         selectedTab = PreviewSectionTab.MP3,
-                                        selectedFormat = OutputFormat.MP3,
+                                        selectedFormat = initialFormat,
                                         selectedAudioBitrate = AudioBitrate.KBPS_320,
                                         selectedVideoQuality = initialClipQualities.firstOrNull(),
                                         editTargetSelection = null,
@@ -363,7 +367,9 @@ class GrabOxViewModel(
                                     )
                                 )
                             }
-                            ensureWaveformExtractedForReady()
+                            if (!preview.isImageOnly) {
+                                ensureWaveformExtractedForReady()
+                            }
                         },
                         onFailure = { err ->
                             if (err is CancellationException) return@fold
@@ -849,7 +855,7 @@ class GrabOxViewModel(
             null
         }
 
-        val format = ready.selectedFormat
+        val format = if (preview.isImageOnly) OutputFormat.JPG else ready.selectedFormat
         val selectedQuality = ready.selectedVideoQuality
             ?: activeClip?.videoQualities?.firstOrNull()
             ?: preview.videoQualities.firstOrNull()
@@ -891,6 +897,7 @@ class GrabOxViewModel(
         val baseQualityLabel = when (format) {
             OutputFormat.MP3 -> ready.selectedAudioBitrate.label
             OutputFormat.MP4 -> selectedQuality?.label ?: str.bestLabel
+            OutputFormat.JPG -> str.photoBadgeLabel
         }
         val editSummary = appliedEdit?.buildSummaryLabel(totalDurationMs, str).orEmpty()
         val qualityLabel = if (editSummary.isNotBlank()) {
@@ -901,6 +908,7 @@ class GrabOxViewModel(
         val baseQualityTag = when (format) {
             OutputFormat.MP3 -> "${ready.selectedAudioBitrate.kbps}kbps"
             OutputFormat.MP4 -> selectedQuality?.label?.replace(" ", "_") ?: "video"
+            OutputFormat.JPG -> "photo"
         }
         val qualityTag = if (appliedEdit != null) "${baseQualityTag}_edit" else baseQualityTag
         val targetFileName = FilenameSanitizer.buildTargetFileName(
@@ -928,7 +936,8 @@ class GrabOxViewModel(
             status = JobStatus.QUEUED,
             progressPercent = 0f,
             statusDetail = str.statusQueued,
-            targetFileName = targetFileName
+            targetFileName = targetFileName,
+            imageDownloadUrl = preview.imageDownloadUrl
         )
 
         _uiState.update { state ->
@@ -997,12 +1006,23 @@ class GrabOxViewModel(
             val statusSnap = mediaEngine.getEngineStatus()
             val refreshedVersion = statusSnap.ytDlpVersion ?: mediaEngine.getExtractorVersion()
             val appReleaseRes = withContext(Dispatchers.IO) {
-                AppReleaseChecker.fetchLatestApkUpdate(BuildConfig.VERSION_NAME)
+                AppReleaseChecker.fetchLatestReleaseInfo(BuildConfig.VERSION_NAME)
             }
             lastReleaseCheckMs = System.currentTimeMillis()
-            val foundUpdate = appReleaseRes.getOrNull()
+            val latestInfo = appReleaseRes.getOrNull()
+            val foundUpdate = latestInfo?.takeIf { it.isNewerThanCurrent && it.hasApkAsset }?.let {
+                AppUpdateInfo(
+                    latestVersion = it.version,
+                    tagName = it.tagName,
+                    releaseUrl = it.releaseUrl,
+                    hasApkAsset = true,
+                    releaseNotes = it.releaseNotes,
+                    publishedAt = it.publishedAt
+                )
+            }
             _uiState.update { state ->
                 val resolvedUpdate = if (appReleaseRes.isSuccess) foundUpdate else state.appUpdateInfo
+                val resolvedLatest = if (appReleaseRes.isSuccess && latestInfo != null) latestInfo else state.latestReleaseInfo
                 val bannerNotice = result.fold(
                     onSuccess = {
                         if (statusSnap.updatedComponents.isNotEmpty()) {
@@ -1025,6 +1045,7 @@ class GrabOxViewModel(
                     extractorVersion = refreshedVersion ?: state.extractorVersion,
                     engineStatus = statusSnap,
                     appUpdateInfo = resolvedUpdate,
+                    latestReleaseInfo = resolvedLatest,
                     bannerNotice = bannerNotice
                 )
             }
@@ -1035,16 +1056,43 @@ class GrabOxViewModel(
         checkForAppReleaseUpdate(force = false)
     }
 
-    private fun checkForAppReleaseUpdate(force: Boolean) {
+    fun loadLatestReleaseNotesIfNeeded(force: Boolean = false) {
+        val isFresh = (System.currentTimeMillis() - lastReleaseCheckMs) < 60_000L
+        if (!force && _uiState.value.latestReleaseInfo != null && isFresh) return
+        checkForAppReleaseUpdate(force = true, showNotesLoading = true)
+    }
+
+    private fun checkForAppReleaseUpdate(force: Boolean, showNotesLoading: Boolean = false) {
         val now = System.currentTimeMillis()
         if (!force && (now - lastReleaseCheckMs) < 15_000L) return
         if (releaseCheckJob?.isActive == true) return
+        if (showNotesLoading) {
+            _uiState.update { it.copy(isLoadingReleaseNotes = true) }
+        }
         releaseCheckJob = viewModelScope.launch(Dispatchers.IO) {
-            val res = AppReleaseChecker.fetchLatestApkUpdate(BuildConfig.VERSION_NAME)
+            val res = AppReleaseChecker.fetchLatestReleaseInfo(BuildConfig.VERSION_NAME)
             lastReleaseCheckMs = System.currentTimeMillis()
             if (res.isSuccess) {
-                val info = res.getOrNull()
-                _uiState.update { it.copy(appUpdateInfo = info) }
+                val latest = res.getOrNull()
+                val update = latest?.takeIf { it.isNewerThanCurrent && it.hasApkAsset }?.let {
+                    AppUpdateInfo(
+                        latestVersion = it.version,
+                        tagName = it.tagName,
+                        releaseUrl = it.releaseUrl,
+                        hasApkAsset = true,
+                        releaseNotes = it.releaseNotes,
+                        publishedAt = it.publishedAt
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        appUpdateInfo = update,
+                        latestReleaseInfo = latest ?: it.latestReleaseInfo,
+                        isLoadingReleaseNotes = false
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(isLoadingReleaseNotes = false) }
             }
         }
     }
@@ -1156,6 +1204,7 @@ class GrabOxViewModel(
                     val qualityTag = when (job.outputFormat) {
                         OutputFormat.MP3 -> "${job.audioBitrate?.kbps ?: 320}kbps"
                         OutputFormat.MP4 -> job.videoQuality?.label?.replace(" ", "_") ?: "video"
+                        OutputFormat.JPG -> "photo"
                     }
                     val targetName = job.targetFileName?.takeIf { it.isNotBlank() }
                         ?: FilenameSanitizer.buildDownloadFileName(

@@ -74,6 +74,7 @@ object MediaStoreSaver {
         val (collectionUri, relativeFolder) = when (outputFormat) {
             OutputFormat.MP3 -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_MUSIC}/GrabOx"
             OutputFormat.MP4 -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_MOVIES}/GrabOx"
+            OutputFormat.JPG -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "${Environment.DIRECTORY_PICTURES}/GrabOx"
         }
 
         val dot = targetFileName.lastIndexOf('.')
@@ -102,7 +103,7 @@ object MediaStoreSaver {
                     }
                     put(MediaStore.Audio.AudioColumns.ALBUM, resolvedTitle)
                     put(MediaStore.Audio.AudioColumns.IS_MUSIC, 1)
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && mediaArtist.isNotBlank()) {
+                } else if (outputFormat == OutputFormat.MP4 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && mediaArtist.isNotBlank()) {
                     put(MediaStore.MediaColumns.ARTIST, mediaArtist)
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -153,6 +154,7 @@ object MediaStoreSaver {
         val baseDirType = when (outputFormat) {
             OutputFormat.MP3 -> Environment.DIRECTORY_MUSIC
             OutputFormat.MP4 -> Environment.DIRECTORY_MOVIES
+            OutputFormat.JPG -> Environment.DIRECTORY_PICTURES
         }
         val baseDir = Environment.getExternalStoragePublicDirectory(baseDirType)
         val grabOxDir = File(baseDir, "GrabOx").apply { mkdirs() }

@@ -139,7 +139,7 @@ class YoutubeDlMediaEngine(
                 }
             }
 
-            val infoFile = writeMetaCacheFile(normalizedTargetUrl, jsonPayload)
+            val infoFile = if (preview.isImageOnly) null else writeMetaCacheFile(normalizedTargetUrl, jsonPayload)
             val readyPreview = preview.copy(cachedInfoJsonPath = infoFile?.absolutePath)
             sessionPreviewCache[canonicalUrl] = System.currentTimeMillis() to readyPreview
             sessionPreviewCache[normalizedTargetUrl] = System.currentTimeMillis() to readyPreview
@@ -218,6 +218,25 @@ class YoutubeDlMediaEngine(
                 }
                 currentCoroutineContext().ensureActive()
                 fetchDefaultPreview(canonicalUrl, platform)
+            }
+        } else if (platform in PHOTO_FALLBACK_PLATFORMS) {
+            try {
+                fetchDefaultPreview(canonicalUrl, platform)
+            } catch (err: Throwable) {
+                if (err is InterruptedException || err is CancellationException) {
+                    throw err
+                }
+                if (shouldAttemptPhotoFallback(platform, err.message)) {
+                    currentCoroutineContext().ensureActive()
+                    val photoPreview = fetchPhotoFallback(canonicalUrl, platform)
+                    if (photoPreview != null) {
+                        photoPreview to "{}"
+                    } else {
+                        throw err
+                    }
+                } else {
+                    throw err
+                }
             }
         } else {
             fetchDefaultPreview(canonicalUrl, platform)
@@ -340,6 +359,10 @@ class YoutubeDlMediaEngine(
                     val safePct = maxOf(highestProgressPct, pct.coerceIn(0f, 100f))
                     highestProgressPct = safePct
                     onProgress(safePct, status, detail)
+                }
+                if (job.outputFormat == OutputFormat.JPG) {
+                    val photoFile = downloadPhotoToWorkDir(job, workDir, emitProgress)
+                    return@runCatching photoFile
                 }
                 emitProgress(0f, JobStatus.DOWNLOADING, "${str.statusDownloadStartPrefix} ${job.platform.displayName}...")
                 ensureFfmpegReady()
@@ -776,6 +799,7 @@ class YoutubeDlMediaEngine(
                 }
                 currentFile
             }
+            OutputFormat.JPG -> inputFile
         }
     }
 
@@ -1420,6 +1444,7 @@ class YoutubeDlMediaEngine(
                     addOption("-f", selector)
                     addOption("--merge-output-format", "mp4")
                 }
+                OutputFormat.JPG -> Unit
             }
         }
     }
@@ -1456,6 +1481,7 @@ class YoutubeDlMediaEngine(
                             "Mengonversi MP3 (${job.qualityLabel})..."
                         }
                         OutputFormat.MP4 -> str.statusMergingMp4
+                        OutputFormat.JPG -> str.downloadingPhotoDetail
                     }
                     onProgress(maxMappedPct, JobStatus.PROCESSING_FFMPEG, detail)
                 } else {
@@ -2027,7 +2053,7 @@ class YoutubeDlMediaEngine(
         val qualities = extractVideoQualities(formats, platform)
         val hasAudioOrVideo = (formats?.length() ?: 0) > 0
         if (!hasAudioOrVideo || (qualities.isEmpty() && !hasAnyAudioFormat(formats))) {
-            if (platform == PlatformSource.INSTAGRAM) {
+            if (platform in PHOTO_FALLBACK_PLATFORMS) {
                 throw IllegalStateException("there is no video in this post")
             }
             throw IllegalStateException("Video unavailable")
@@ -2213,6 +2239,346 @@ class YoutubeDlMediaEngine(
         return "i/o operation on closed file" in lower ||
             "cannot parse data" in lower ||
             "unable to extract" in lower
+    }
+
+    private fun fetchPhotoFallback(canonicalUrl: String, platform: PlatformSource): MediaPreview? {
+        if (platform !in PHOTO_FALLBACK_PLATFORMS) return null
+        return when (platform) {
+            PlatformSource.INSTAGRAM -> fetchInstagramPhotoFallback(canonicalUrl)
+            PlatformSource.PINTEREST -> fetchPinterestPhotoFallback(canonicalUrl)
+            PlatformSource.X,
+            PlatformSource.FACEBOOK -> fetchGenericPhotoFallback(canonicalUrl, platform)
+            else -> null
+        }
+    }
+
+    private fun fetchInstagramPhotoFallback(canonicalUrl: String): MediaPreview? {
+        val shortcode = extractInstagramPostShortcode(canonicalUrl) ?: return null
+        val page = fetchPublicPageHtmlAndFinalUrl(canonicalUrl, PlatformSource.INSTAGRAM)
+        val html = page?.first
+        val parsed = if (html != null) parsePhotoMetaFromHtml(canonicalUrl, PlatformSource.INSTAGRAM, html) else null
+        if (parsed == null && html != null && hasOgVideoMeta(html)) {
+            return null
+        }
+        val highResUrl = resolveInstagramMediaRedirectUrl(shortcode)
+        val chosenImageUrl = highResUrl?.takeIf { isAllowedPhotoImageUrl(PlatformSource.INSTAGRAM, it) }
+            ?: parsed?.imageDownloadUrl?.takeIf { isAllowedPhotoImageUrl(PlatformSource.INSTAGRAM, it) }
+            ?: return null
+        return MediaPreview(
+            canonicalUrl = canonicalUrl,
+            platform = PlatformSource.INSTAGRAM,
+            title = parsed?.title?.takeIf { it.isNotBlank() } ?: "Foto Instagram $shortcode",
+            creator = parsed?.creator.orEmpty(),
+            thumbnailUrl = chosenImageUrl,
+            durationSeconds = 0,
+            videoQualities = emptyList(),
+            isImageOnly = true,
+            imageDownloadUrl = chosenImageUrl
+        )
+    }
+
+    private fun fetchPinterestPhotoFallback(canonicalUrl: String): MediaPreview? {
+        val page = fetchPublicPageHtmlAndFinalUrl(canonicalUrl, PlatformSource.PINTEREST)
+        val resolvedUrl = page?.second?.takeIf {
+            val host = runCatching { URI(it).host?.lowercase(Locale.US)?.trimEnd('.') }.getOrNull()
+            host != null && isAllowedPlatformPageHost(PlatformSource.PINTEREST, host)
+        } ?: canonicalUrl
+        val html = page?.first
+        if (html != null && hasOgVideoMeta(html)) {
+            return null
+        }
+
+        val oembedJson = fetchPinterestOembedJson(resolvedUrl)
+        val oembedParsed = if (oembedJson != null) {
+            parsePinterestOembedJson(canonicalUrl, oembedJson)
+        } else {
+            null
+        }
+        if (oembedParsed != null) {
+            val bestImg = resolveBestPinterestImageUrl(oembedParsed.imageDownloadUrl.orEmpty())
+                ?: oembedParsed.imageDownloadUrl
+            if (bestImg != null && isAllowedPhotoImageUrl(PlatformSource.PINTEREST, bestImg)) {
+                return oembedParsed.copy(
+                    thumbnailUrl = bestImg,
+                    imageDownloadUrl = bestImg
+                )
+            }
+        }
+
+        if (html != null) {
+            val htmlParsed = parsePhotoMetaFromHtml(canonicalUrl, PlatformSource.PINTEREST, html)
+            if (htmlParsed != null) return htmlParsed
+        }
+        return null
+    }
+
+    private fun fetchGenericPhotoFallback(canonicalUrl: String, platform: PlatformSource): MediaPreview? {
+        val page = fetchPublicPageHtmlAndFinalUrl(canonicalUrl, platform) ?: return null
+        val parsed = parsePhotoMetaFromHtml(canonicalUrl, platform, page.first) ?: return null
+        val upgradedUrl = upgradePhotoImageUrl(platform, parsed.imageDownloadUrl.orEmpty())
+        val finalImg = upgradedUrl.takeIf { isAllowedPhotoImageUrl(platform, it) }
+            ?: parsed.imageDownloadUrl?.takeIf { isAllowedPhotoImageUrl(platform, it) }
+            ?: return null
+        return parsed.copy(
+            thumbnailUrl = finalImg,
+            imageDownloadUrl = finalImg
+        )
+    }
+
+    private fun fetchPinterestOembedJson(pinUrl: String): String? {
+        val uri = runCatching { URI(pinUrl) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase(Locale.US)?.trimEnd('.') ?: return null
+        if (!uri.scheme.equals("https", ignoreCase = true) ||
+            !uri.userInfo.isNullOrEmpty() ||
+            !isAllowedPlatformPageHost(PlatformSource.PINTEREST, host)
+        ) {
+            return null
+        }
+        val encoded = java.net.URLEncoder.encode(pinUrl, Charsets.UTF_8.name())
+        val endpoint = "https://www.pinterest.com/oembed.json?url=$encoded"
+        var conn: HttpURLConnection? = null
+        return runCatching {
+            val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+                setRequestProperty("Accept", "application/json")
+            }
+            conn = connection
+            if (connection.responseCode !in 200..299) return@runCatching null
+            val out = java.io.ByteArrayOutputStream()
+            BufferedInputStream(connection.inputStream, 8 * 1024).use { input ->
+                val buf = ByteArray(8 * 1024)
+                var total = 0
+                while (total < 64_000) {
+                    val r = input.read(buf, 0, minOf(buf.size, 64_000 - total))
+                    if (r <= 0) break
+                    out.write(buf, 0, r)
+                    total += r
+                }
+            }
+            out.toString(Charsets.UTF_8.name())
+        }.getOrNull().also { conn?.disconnect() }
+    }
+
+    private fun resolveBestPinterestImageUrl(rawThumbUrl: String): String? {
+        if (!isAllowedPhotoImageUrl(PlatformSource.PINTEREST, rawThumbUrl)) return null
+        val candidates = buildPhotoImageCandidates(PlatformSource.PINTEREST, rawThumbUrl)
+        for (cand in candidates) {
+            if (cand == rawThumbUrl) return cand
+            if (isImageUrlReachable(PlatformSource.PINTEREST, cand)) return cand
+        }
+        return rawThumbUrl
+    }
+
+    private fun isImageUrlReachable(platform: PlatformSource, rawUrl: String): Boolean {
+        if (!isAllowedPhotoImageUrl(platform, rawUrl)) return false
+        var conn: HttpURLConnection? = null
+        return runCatching {
+            val connection = (URL(rawUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "HEAD"
+                instanceFollowRedirects = false
+                connectTimeout = 4_000
+                readTimeout = 4_000
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+            }
+            conn = connection
+            connection.responseCode in 200..299
+        }.getOrDefault(false).also { conn?.disconnect() }
+    }
+
+    private fun fetchPublicPageHtmlAndFinalUrl(
+        canonicalUrl: String,
+        platform: PlatformSource
+    ): Pair<String, String>? {
+        val ua = when (platform) {
+            PlatformSource.X -> "Twitterbot/1.0"
+            else -> "facebookexternalhit/1.1"
+        }
+        var current = canonicalUrl
+        return runCatching {
+            repeat(5) { hop ->
+                val uri = URI(current)
+                val host = uri.host?.lowercase(Locale.US)?.trimEnd('.') ?: return@runCatching null
+                if (!uri.scheme.equals("https", ignoreCase = true) ||
+                    !uri.userInfo.isNullOrEmpty() ||
+                    !isAllowedPlatformPageHost(platform, host)
+                ) {
+                    return@runCatching null
+                }
+                val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 8_000
+                    readTimeout = 8_000
+                    setRequestProperty("User-Agent", ua)
+                    setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+                    setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                }
+                try {
+                    val code = conn.responseCode
+                    if (code in 300..399 && hop < 4) {
+                        val loc = conn.getHeaderField("Location").orEmpty()
+                        val lowerLoc = loc.lowercase(Locale.US)
+                        if (loc.isBlank() ||
+                            "/accounts/login" in lowerLoc ||
+                            "/i/flow/login" in lowerLoc ||
+                            lowerLoc.contains("/login?")
+                        ) {
+                            return@runCatching null
+                        }
+                        current = uri.resolve(loc).toString()
+                    } else if (code in 200..299) {
+                        val out = java.io.ByteArrayOutputStream()
+                        val maxBytes = if (platform == PlatformSource.PINTEREST) 1_000_000 else 600_000
+                        BufferedInputStream(conn.inputStream, 16 * 1024).use { input ->
+                            val buf = ByteArray(16 * 1024)
+                            var total = 0
+                            while (total < maxBytes) {
+                                val r = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+                                if (r <= 0) break
+                                out.write(buf, 0, r)
+                                total += r
+                            }
+                        }
+                        return@runCatching out.toString(Charsets.UTF_8.name()) to current
+                    } else {
+                        return@runCatching null
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
+    private fun resolveInstagramMediaRedirectUrl(shortcode: String): String? {
+        val mediaUrl = "https://www.instagram.com/p/$shortcode/media/?size=l"
+        var conn: HttpURLConnection? = null
+        return runCatching {
+            val connection = (URL(mediaUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 8_000
+                readTimeout = 8_000
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+            }
+            conn = connection
+            val code = connection.responseCode
+            if (code in 300..399) {
+                val loc = connection.getHeaderField("Location").orEmpty()
+                loc.takeIf { isAllowedPhotoImageUrl(PlatformSource.INSTAGRAM, it) }
+            } else {
+                null
+            }
+        }.getOrNull().also { conn?.disconnect() }
+    }
+
+    private suspend fun downloadPhotoToWorkDir(
+        job: DownloadJob,
+        workDir: File,
+        onProgress: (progressPercent: Float, status: JobStatus, detail: String) -> Unit
+    ): File {
+        val str = grabOxStringsFor(activeLanguage)
+        onProgress(5f, JobStatus.DOWNLOADING, str.downloadingPhotoDetail)
+        val candidates = buildList {
+            job.imageDownloadUrl?.takeIf { isAllowedPhotoImageUrl(job.platform, it) }?.let { raw ->
+                addAll(buildPhotoImageCandidates(job.platform, raw))
+            }
+            job.thumbnailUrl?.takeIf { isAllowedPhotoImageUrl(job.platform, it) }?.let { raw ->
+                addAll(buildPhotoImageCandidates(job.platform, raw))
+            }
+            if (job.platform == PlatformSource.INSTAGRAM) {
+                extractInstagramPostShortcode(job.canonicalUrl)?.let { code ->
+                    resolveInstagramMediaRedirectUrl(code)?.let { add(it) }
+                }
+            }
+        }.distinct()
+        if (candidates.isEmpty()) {
+            throw IOException("there is no video in this post")
+        }
+
+        val tempFile = File(workDir, "photo_${System.currentTimeMillis()}.tmp")
+        var lastErr: Throwable? = null
+        for (startUrl in candidates) {
+            checkNotCancelled(job.id)
+            var current = startUrl
+            try {
+                repeat(4) { hop ->
+                    val uri = URI(current)
+                    if (!isAllowedPhotoImageUrl(job.platform, current)) {
+                        throw IOException("URL gambar tidak diizinkan.")
+                    }
+                    val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        connectTimeout = 10_000
+                        readTimeout = 15_000
+                        setRequestProperty("User-Agent", "Mozilla/5.0")
+                    }
+                    try {
+                        val code = conn.responseCode
+                        if (code in 300..399 && hop < 3) {
+                            val loc = conn.getHeaderField("Location").orEmpty()
+                            if (loc.isBlank()) throw IOException("Redirect gambar kosong.")
+                            current = uri.resolve(loc).toString()
+                        } else if (code in 200..299) {
+                            val expectedBytes = conn.contentLengthLong.takeIf { it > 0L }
+                            if (expectedBytes != null && expectedBytes > MAX_IMAGE_DOWNLOAD_BYTES) {
+                                throw IOException("Ukuran foto melebihi batas maksimum.")
+                            }
+                            BufferedInputStream(conn.inputStream, 32 * 1024).use { input ->
+                                tempFile.outputStream().use { out ->
+                                    val buf = ByteArray(16 * 1024)
+                                    var total = 0L
+                                    var lastEmitMs = 0L
+                                    while (true) {
+                                        checkNotCancelled(job.id)
+                                        val r = input.read(buf)
+                                        if (r <= 0) break
+                                        total += r
+                                        if (total > MAX_IMAGE_DOWNLOAD_BYTES) {
+                                            throw IOException("Ukuran foto melebihi batas maksimum.")
+                                        }
+                                        out.write(buf, 0, r)
+                                        val now = System.currentTimeMillis()
+                                        if (expectedBytes != null && (now - lastEmitMs) >= 180L) {
+                                            lastEmitMs = now
+                                            val pct = (10f + (total.toFloat() / expectedBytes.toFloat()) * 85f)
+                                                .coerceIn(10f, 95f)
+                                            onProgress(
+                                                pct,
+                                                JobStatus.DOWNLOADING,
+                                                String.format(Locale.US, "%s %.0f%%", str.downloadingPhotoDetail.removeSuffix("..."), pct)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            val header = ByteArray(16)
+                            val readHeader = tempFile.inputStream().use { it.read(header) }
+                            val sniffedExt = sniffImageExtensionFromBytes(header, readHeader)
+                                ?: throw IOException("Format gambar tidak valid.")
+                            val finalFile = File(workDir, "photo_${System.currentTimeMillis()}$sniffedExt")
+                            if (!tempFile.renameTo(finalFile)) {
+                                tempFile.copyTo(finalFile, overwrite = true)
+                                tempFile.delete()
+                            }
+                            onProgress(98f, JobStatus.DOWNLOADING, str.downloadingPhotoDetail)
+                            return finalFile
+                        } else {
+                            throw IOException("HTTP Error $code")
+                        }
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+            } catch (e: Throwable) {
+                tempFile.delete()
+                if (e is CancellationException) throw e
+                lastErr = e
+            }
+        }
+        throw lastErr ?: IOException("Gagal mengunduh foto ${job.platform.displayName}.")
     }
 
     private fun pickBestThumbnail(obj: JSONObject): String? {
@@ -2874,6 +3240,7 @@ class YoutubeDlMediaEngine(
                         (videoCap + cleanRaw * (audioSpan / 100f)).coerceIn(videoCap, mp4Cap)
                     }
                 }
+                OutputFormat.JPG -> cleanRaw.coerceIn(0f, 95f)
             }
         }
 
@@ -3648,6 +4015,323 @@ class YoutubeDlMediaEngine(
                         ?.takeIf { it.isNotEmpty() }
                 }
             }.getOrNull()
+        }
+
+        private const val MAX_IMAGE_DOWNLOAD_BYTES = 20L * 1024L * 1024L
+
+        internal val PHOTO_FALLBACK_PLATFORMS = setOf(
+            PlatformSource.INSTAGRAM,
+            PlatformSource.PINTEREST,
+            PlatformSource.X,
+            PlatformSource.FACEBOOK
+        )
+
+        internal fun shouldAttemptPhotoFallback(platform: PlatformSource, rawError: String?): Boolean {
+            if (platform !in PHOTO_FALLBACK_PLATFORMS) return false
+            val lower = rawError.orEmpty().lowercase(Locale.US)
+            if ("private" in lower ||
+                "login required" in lower ||
+                "drm" in lower ||
+                "is_live" in lower ||
+                "suspended" in lower ||
+                "does not exist" in lower ||
+                "not found" in lower ||
+                "http error 404" in lower ||
+                "deleted" in lower
+            ) {
+                return false
+            }
+            return "no video formats found" in lower ||
+                "there is no video in this post" in lower ||
+                "no video could be found" in lower ||
+                "no video" in lower ||
+                "unsupported url" in lower ||
+                "cannot parse data" in lower ||
+                "requested format is not available" in lower ||
+                "cannot link executable" in lower ||
+                "em_aarch64" in lower ||
+                "em_x86_64" in lower
+        }
+
+        internal fun isAllowedPlatformPageHost(platform: PlatformSource, host: String): Boolean {
+            val h = host.lowercase(Locale.US).trimEnd('.')
+            return when (platform) {
+                PlatformSource.INSTAGRAM ->
+                    h == "instagram.com" || h == "www.instagram.com" || h.endsWith(".instagram.com")
+                PlatformSource.PINTEREST ->
+                    h == "pin.it" || h == "pinterest.com" || h.endsWith(".pinterest.com")
+                PlatformSource.X ->
+                    h == "x.com" || h == "www.x.com" || h == "mobile.x.com" ||
+                        h == "twitter.com" || h == "www.twitter.com" || h == "mobile.twitter.com"
+                PlatformSource.FACEBOOK ->
+                    h == "facebook.com" || h.endsWith(".facebook.com") || h == "fb.watch"
+                else -> false
+            }
+        }
+
+        internal fun extractInstagramPostShortcode(url: String): String? {
+            val uri = runCatching { URI(url) }.getOrNull() ?: return null
+            val host = uri.host?.lowercase(Locale.US)?.trimEnd('.') ?: return null
+            if (!isAllowedPlatformPageHost(PlatformSource.INSTAGRAM, host)) {
+                return null
+            }
+            val segments = uri.path.orEmpty().split('/').filter { it.isNotBlank() }
+            val idx = segments.indexOfFirst { it.equals("p", ignoreCase = true) || it.equals("reel", ignoreCase = true) }
+            if (idx < 0 || idx + 1 >= segments.size) return null
+            return segments[idx + 1].takeIf { Regex("""^[A-Za-z0-9_-]{5,32}$""").matches(it) }
+        }
+
+        internal fun isAllowedPhotoImageUrl(platform: PlatformSource, rawUrl: String): Boolean {
+            val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
+            if (!uri.scheme.equals("https", ignoreCase = true) || !uri.userInfo.isNullOrEmpty()) {
+                return false
+            }
+            val host = uri.host?.lowercase(Locale.US)?.trimEnd('.') ?: return false
+            val path = uri.path.orEmpty().lowercase(Locale.US)
+            return when (platform) {
+                PlatformSource.INSTAGRAM ->
+                    host.endsWith(".cdninstagram.com") ||
+                        host.endsWith(".fbcdn.net") ||
+                        host == "instagram.com" ||
+                        host == "www.instagram.com"
+                PlatformSource.PINTEREST ->
+                    host.endsWith(".pinimg.com")
+                PlatformSource.X ->
+                    host == "pbs.twimg.com" && path.startsWith("/media/")
+                PlatformSource.FACEBOOK ->
+                    (host.endsWith(".fbcdn.net") || host.endsWith(".fbsbx.com")) &&
+                        !host.startsWith("static.") &&
+                        "/rsrc.php" !in path &&
+                        "safe_image.php" !in path &&
+                        "/emoji" !in path
+                else -> false
+            }
+        }
+
+        internal fun upgradePhotoImageUrl(platform: PlatformSource, rawUrl: String): String {
+            return when (platform) {
+                PlatformSource.PINTEREST -> rawUrl.replace(
+                    Regex("""https://i\.pinimg\.com/(?:236x|474x|564x)/""", RegexOption.IGNORE_CASE),
+                    "https://i.pinimg.com/originals/"
+                )
+                PlatformSource.X -> {
+                    if (Regex("""[?&]name=""", RegexOption.IGNORE_CASE).containsMatchIn(rawUrl)) {
+                        rawUrl.replace(Regex("""([?&]name=)[^&]+""", RegexOption.IGNORE_CASE), "$1orig")
+                    } else if ('?' in rawUrl) {
+                        "$rawUrl&name=orig"
+                    } else {
+                        "$rawUrl?name=orig"
+                    }
+                }
+                else -> rawUrl
+            }
+        }
+
+        internal fun buildPhotoImageCandidates(platform: PlatformSource, rawUrl: String): List<String> {
+            return when (platform) {
+                PlatformSource.PINTEREST -> buildList {
+                    val orig = upgradePhotoImageUrl(platform, rawUrl)
+                    val m736 = rawUrl.replace(
+                        Regex("""https://i\.pinimg\.com/(?:originals|236x|474x|564x)/""", RegexOption.IGNORE_CASE),
+                        "https://i.pinimg.com/736x/"
+                    )
+                    add(orig)
+                    add(m736)
+                    add(rawUrl)
+                }.distinct()
+                PlatformSource.X -> buildList {
+                    add(upgradePhotoImageUrl(platform, rawUrl))
+                    add(rawUrl)
+                }.distinct()
+                else -> listOf(rawUrl)
+            }
+        }
+
+        internal fun hasOgVideoMeta(html: String): Boolean {
+            return Regex("""<meta\b[^>]+(?:property|name)\s*=\s*["']og:video["']""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(html)
+        }
+
+        internal fun extractMetaTags(html: String): Map<String, String> {
+            val metaMap = LinkedHashMap<String, String>()
+            val tagRegex = Regex("""<meta\b[^>]*>""", RegexOption.IGNORE_CASE)
+            val keyRegex = Regex("""(?:property|name)\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            val contentRegex = Regex("""content\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
+            for (tagMatch in tagRegex.findAll(html)) {
+                val tag = tagMatch.value
+                val keyMatch = keyRegex.find(tag) ?: continue
+                val contentMatch = contentRegex.find(tag) ?: continue
+                val key = keyMatch.groupValues[1].lowercase(Locale.US).trim()
+                if (key !in metaMap) {
+                    metaMap[key] = decodeHtmlEntities(contentMatch.groupValues[1]).trim()
+                }
+            }
+            return metaMap
+        }
+
+        private fun extractJsonStringField(jsonText: String, key: String): String? {
+            val match = Regex(""""${Regex.escape(key)}"\s*:\s*"((?:\\.|[^"\\])*)"""").find(jsonText)
+                ?: return null
+            val raw = match.groupValues[1]
+            val sb = StringBuilder(raw.length)
+            var i = 0
+            while (i < raw.length) {
+                val ch = raw[i]
+                if (ch == '\\' && i + 1 < raw.length) {
+                    when (val next = raw[i + 1]) {
+                        '"' -> sb.append('"')
+                        '\\' -> sb.append('\\')
+                        '/' -> sb.append('/')
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000C')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'u' -> {
+                            if (i + 5 < raw.length) {
+                                val code = raw.substring(i + 2, i + 6).toIntOrNull(16)
+                                if (code != null) {
+                                    sb.append(code.toChar())
+                                    i += 4
+                                }
+                            }
+                        }
+                        else -> sb.append(next)
+                    }
+                    i += 2
+                } else {
+                    sb.append(ch)
+                    i += 1
+                }
+            }
+            return sb.toString()
+        }
+
+        internal fun parsePinterestOembedJson(canonicalUrl: String, jsonText: String): MediaPreview? {
+            val thumb = extractJsonStringField(jsonText, "thumbnail_url")
+                ?.trim()
+                ?.takeIf { isAllowedPhotoImageUrl(PlatformSource.PINTEREST, it) }
+                ?: return null
+            val title = extractJsonStringField(jsonText, "title")
+                ?.trim()
+                ?.take(90)
+                ?.ifBlank { "Foto Pinterest" }
+                ?: "Foto Pinterest"
+            val author = extractJsonStringField(jsonText, "author_name")?.trim().orEmpty()
+            return MediaPreview(
+                canonicalUrl = canonicalUrl,
+                platform = PlatformSource.PINTEREST,
+                title = title,
+                creator = author,
+                thumbnailUrl = thumb,
+                durationSeconds = 0,
+                videoQualities = emptyList(),
+                isImageOnly = true,
+                imageDownloadUrl = thumb
+            )
+        }
+
+        internal fun parsePhotoMetaFromHtml(
+            canonicalUrl: String,
+            platform: PlatformSource,
+            html: String
+        ): MediaPreview? {
+            if (platform !in PHOTO_FALLBACK_PLATFORMS || hasOgVideoMeta(html)) {
+                return null
+            }
+            val metaMap = extractMetaTags(html)
+            val metaImageUrl = (metaMap["og:image"] ?: metaMap["og:image:secure_url"] ?: metaMap["twitter:image"])
+                ?.takeIf { isAllowedPhotoImageUrl(platform, it) }
+            val imageUrl = metaImageUrl ?: if (platform == PlatformSource.PINTEREST) {
+                Regex("""https://i\.pinimg\.com/(?:originals|736x)/[^"'\\<>\s)]+\.(?:jpg|jpeg|png|webp)""", RegexOption.IGNORE_CASE)
+                    .find(html)
+                    ?.value
+                    ?.takeIf { isAllowedPhotoImageUrl(PlatformSource.PINTEREST, it) }
+            } else {
+                null
+            } ?: return null
+
+            val twitterTitle = metaMap["twitter:title"].orEmpty()
+            val ogTitle = metaMap["og:title"].orEmpty()
+            val ogDesc = metaMap["og:description"].orEmpty()
+            val ogUrl = metaMap["og:url"].orEmpty()
+
+            val displayCreator = when (platform) {
+                PlatformSource.INSTAGRAM -> {
+                    val igHandle = Regex("""\(@([A-Za-z0-9._]+)\)""").find(twitterTitle)?.groupValues?.getOrNull(1)
+                        ?: Regex("""instagram\.com/([A-Za-z0-9._]+)/p/""").find(ogUrl)?.groupValues?.getOrNull(1)
+                    igHandle?.let { "@$it" }.orEmpty()
+                }
+                PlatformSource.X -> {
+                    metaMap["twitter:creator"].orEmpty().trim().takeIf { it.startsWith("@") }
+                        ?: Regex("""\(@([A-Za-z0-9_]+)\)""").find(ogTitle)?.groupValues?.getOrNull(1)?.let { "@$it" }.orEmpty()
+                }
+                PlatformSource.FACEBOOK -> ""
+                PlatformSource.PINTEREST -> ""
+                else -> ""
+            }
+
+            val captionTitle = when (platform) {
+                PlatformSource.INSTAGRAM ->
+                    Regex("""on Instagram:\s*"(.*)"\s*$""", RegexOption.DOT_MATCHES_ALL)
+                        .find(ogTitle)
+                        ?.groupValues
+                        ?.getOrNull(1)
+                        ?.replace(Regex("""\s+"""), " ")
+                        ?.trim()
+                        ?.take(90)
+                        ?.takeIf { it.isNotBlank() }
+                        ?: twitterTitle.substringBefore(" • ").trim().takeIf { it.isNotBlank() }
+                        ?: "Foto Instagram"
+                PlatformSource.X ->
+                    ogDesc.replace(Regex("""\s+"""), " ").trim().take(90).takeIf { it.isNotBlank() }
+                        ?: ogTitle.take(90).takeIf { it.isNotBlank() }
+                        ?: "Foto X"
+                PlatformSource.FACEBOOK ->
+                    ogDesc.replace(Regex("""\s+"""), " ").trim().take(90).takeIf { it.isNotBlank() }
+                        ?: ogTitle.take(90).takeIf { it.isNotBlank() }
+                        ?: "Foto Facebook"
+                PlatformSource.PINTEREST ->
+                    ogTitle.take(90).takeIf { it.isNotBlank() }
+                        ?: ogDesc.take(90).takeIf { it.isNotBlank() }
+                        ?: "Foto Pinterest"
+                else -> "Foto ${platform.displayName}"
+            }
+
+            return MediaPreview(
+                canonicalUrl = canonicalUrl,
+                platform = platform,
+                title = captionTitle,
+                creator = displayCreator,
+                thumbnailUrl = imageUrl,
+                durationSeconds = 0,
+                videoQualities = emptyList(),
+                isImageOnly = true,
+                imageDownloadUrl = imageUrl
+            )
+        }
+
+        private fun decodeHtmlEntities(raw: String): String {
+            val basic = raw
+                .replace("&amp;", "&")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&apos;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+            return Regex("""&#(x?[0-9A-Fa-f]+);""").replace(basic) { match ->
+                val token = match.groupValues[1]
+                val codePoint = if (token.startsWith("x", ignoreCase = true)) {
+                    token.substring(1).toIntOrNull(16)
+                } else {
+                    token.toIntOrNull(10)
+                }
+                if (codePoint != null && codePoint in 0..0x10FFFF) {
+                    String(Character.toChars(codePoint))
+                } else {
+                    match.value
+                }
+            }
         }
     }
 }

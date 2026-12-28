@@ -938,7 +938,7 @@ private fun SlidingEditTargetToggle(
         val activeIndex = when (selectedTarget) {
             OutputFormat.MP3 -> 0
             OutputFormat.MP4 -> 1
-            null -> 0
+            OutputFormat.JPG, null -> 0
         }
         val thumbOffset by animateDpAsState(
             targetValue = segmentWidth * activeIndex,

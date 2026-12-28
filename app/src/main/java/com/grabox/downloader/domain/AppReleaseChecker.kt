@@ -6,13 +6,34 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 
 data class AppUpdateInfo(
     val latestVersion: String,
     val tagName: String,
     val releaseUrl: String,
-    val hasApkAsset: Boolean
+    val hasApkAsset: Boolean,
+    val releaseNotes: String = "",
+    val publishedAt: String? = null
 )
+
+data class LatestReleaseInfo(
+    val version: String,
+    val tagName: String,
+    val releaseUrl: String,
+    val releaseNotes: String,
+    val publishedAt: String?,
+    val hasApkAsset: Boolean,
+    val isNewerThanCurrent: Boolean
+)
+
+sealed interface ReleaseNoteBlock {
+    data class Heading(val text: String) : ReleaseNoteBlock
+    data class Bullet(val text: String) : ReleaseNoteBlock
+    data class Paragraph(val text: String) : ReleaseNoteBlock
+}
 
 data class EngineComponentVersion(
     val id: String,
@@ -67,12 +88,25 @@ object AppReleaseChecker {
     private const val MAX_RESPONSE_BYTES = 256 * 1024
 
     fun fetchLatestApkUpdate(currentVersion: String): Result<AppUpdateInfo?> = runCatching {
+        val info = fetchLatestReleaseInfo(currentVersion).getOrThrow() ?: return@runCatching null
+        if (!info.isNewerThanCurrent || !info.hasApkAsset) return@runCatching null
+        AppUpdateInfo(
+            latestVersion = info.version,
+            tagName = info.tagName,
+            releaseUrl = info.releaseUrl,
+            hasApkAsset = true,
+            releaseNotes = info.releaseNotes,
+            publishedAt = info.publishedAt
+        )
+    }
+
+    fun fetchLatestReleaseInfo(currentVersion: String): Result<LatestReleaseInfo?> = runCatching {
         val jsonText = executeHttpsGet(
             initialUrl = LATEST_RELEASE_API_URL,
             allowedHosts = allowedGitHubHosts,
             acceptHeader = "application/vnd.github+json"
         ) ?: return@runCatching null
-        parseLatestApkReleaseJson(jsonText, currentVersion)
+        parseLatestReleaseJson(jsonText, currentVersion)
     }
 
     fun fetchLatestStableMavenVersion(metadataUrl: String): String? {
@@ -88,6 +122,24 @@ object AppReleaseChecker {
         jsonText: String,
         currentVersion: String
     ): AppUpdateInfo? {
+        val info = parseLatestReleaseJson(jsonText, currentVersion) ?: return null
+        if (!info.isNewerThanCurrent || !info.hasApkAsset) {
+            return null
+        }
+        return AppUpdateInfo(
+            latestVersion = info.version,
+            tagName = info.tagName,
+            releaseUrl = info.releaseUrl,
+            hasApkAsset = true,
+            releaseNotes = info.releaseNotes,
+            publishedAt = info.publishedAt
+        )
+    }
+
+    internal fun parseLatestReleaseJson(
+        jsonText: String,
+        currentVersion: String
+    ): LatestReleaseInfo? {
         if (jsonText.isBlank()) return null
         val root = MiniJsonParser.parseObject(jsonText) ?: return null
         val isDraft = root["draft"] as? Boolean ?: false
@@ -96,7 +148,7 @@ object AppReleaseChecker {
             return null
         }
         val tagName = (root["tag_name"] as? String)?.trim().orEmpty()
-        if (tagName.isEmpty() || !isVersionNewer(tagName, currentVersion)) {
+        if (tagName.isEmpty()) {
             return null
         }
 
@@ -106,17 +158,99 @@ object AppReleaseChecker {
             val assetName = (map["name"] as? String)?.trim().orEmpty()
             assetName.endsWith(".apk", ignoreCase = true)
         } == true
-        if (!hasApk) return null
 
         val safeReleaseUrl = sanitizeReleasePageUrl(root["html_url"] as? String)
-        val normalizedLatest = tagName.removePrefix("v").removePrefix("V").trim()
-        return AppUpdateInfo(
-            latestVersion = normalizedLatest,
+        val normalizedVersion = tagName.removePrefix("v").removePrefix("V").trim()
+        val rawBody = (root["body"] as? String).orEmpty()
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .trim()
+            .take(MAX_RELEASE_NOTES_CHARS)
+        val publishedAt = (root["published_at"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+
+        return LatestReleaseInfo(
+            version = normalizedVersion,
             tagName = tagName,
             releaseUrl = safeReleaseUrl,
-            hasApkAsset = true
+            releaseNotes = rawBody,
+            publishedAt = publishedAt,
+            hasApkAsset = hasApk,
+            isNewerThanCurrent = isVersionNewer(tagName, currentVersion)
         )
     }
+
+    internal fun parseReleaseNotes(rawBody: String?): List<ReleaseNoteBlock> {
+        val cleaned = rawBody.orEmpty()
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .trim()
+            .take(MAX_RELEASE_NOTES_CHARS)
+        if (cleaned.isEmpty()) return emptyList()
+
+        return buildList {
+            val paragraphBuf = StringBuilder()
+            fun flushParagraph() {
+                val text = stripSimpleMarkdown(paragraphBuf.toString().trim())
+                paragraphBuf.setLength(0)
+                if (text.isNotEmpty()) add(ReleaseNoteBlock.Paragraph(text))
+            }
+
+            for (rawLine in cleaned.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.isEmpty()) {
+                    flushParagraph()
+                    continue
+                }
+                when {
+                    line.startsWith("#") -> {
+                        flushParagraph()
+                        val headingText = stripSimpleMarkdown(line.trimStart('#').trim())
+                        if (headingText.isNotEmpty()) add(ReleaseNoteBlock.Heading(headingText))
+                    }
+                    line.startsWith("- ") || line.startsWith("* ") || line.startsWith("• ") -> {
+                        flushParagraph()
+                        val bulletText = stripSimpleMarkdown(line.drop(2).trim())
+                        if (bulletText.isNotEmpty()) add(ReleaseNoteBlock.Bullet(bulletText))
+                    }
+                    Regex("""^\d+\.\s+""").containsMatchIn(line) -> {
+                        flushParagraph()
+                        val bulletText = stripSimpleMarkdown(line.replaceFirst(Regex("""^\d+\.\s+"""), "").trim())
+                        if (bulletText.isNotEmpty()) add(ReleaseNoteBlock.Bullet(bulletText))
+                    }
+                    else -> {
+                        if (paragraphBuf.isNotEmpty()) paragraphBuf.append(' ')
+                        paragraphBuf.append(line)
+                    }
+                }
+            }
+            flushParagraph()
+        }
+    }
+
+    internal fun formatReleaseDate(publishedAt: String?, language: AppLanguage): String? {
+        val raw = publishedAt?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return runCatching {
+            val parser = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            val date = parser.parse(raw) ?: return@runCatching null
+            val outPattern = if (language == AppLanguage.ENG) "MMM d, yyyy" else "d MMM yyyy"
+            val outLocale = if (language == AppLanguage.ENG) Locale.US else Locale.forLanguageTag("id-ID")
+            SimpleDateFormat(outPattern, outLocale).format(date)
+        }.getOrNull()
+    }
+
+    private fun stripSimpleMarkdown(input: String): String {
+        return input
+            .replace(Regex("""\[([^\]]+)\]\([^)]+\)"""), "$1")
+            .replace(Regex("""\*\*([^*]+)\*\*"""), "$1")
+            .replace(Regex("""__([^_]+)__"""), "$1")
+            .replace("`", "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    private const val MAX_RELEASE_NOTES_CHARS = 6_000
 
     private class MiniJsonParser(private val text: String) {
         private var pos = 0

@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -29,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.grabox.downloader.domain.LocalAppStrings
 import com.grabox.downloader.domain.grabOxStringsFor
 import com.grabox.downloader.ui.GrabOxScreen
@@ -84,7 +84,7 @@ class MainActivity : ComponentActivity() {
         requestNecessaryRuntimePermissions()
 
         setContent {
-            val state by viewModel.uiState.collectAsState()
+            val state by viewModel.uiState.collectAsStateWithLifecycle()
             var showSplash by rememberSaveable { mutableStateOf(!launchedWithShare) }
 
             LaunchedEffect(state.isDarkTheme) {
@@ -157,6 +157,7 @@ class MainActivity : ComponentActivity() {
                         onSelectLanguage = viewModel::onSelectLanguage,
                         onUpdateEngine = viewModel::updateExtractorEngine,
                         onRefreshUpdateStatus = viewModel::refreshUpdateStatus,
+                        onRequestReleaseNotes = { viewModel.loadLatestReleaseNotesIfNeeded(force = false) },
                         onDismissBanner = viewModel::dismissBanner,
                         onRefreshPreviewStream = viewModel::refreshPreviewStreamsForReady
                     )

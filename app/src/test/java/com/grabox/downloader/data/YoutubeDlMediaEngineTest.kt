@@ -904,4 +904,95 @@ class YoutubeDlMediaEngineTest {
         assertEquals("2026.12.12", YoutubeDlMediaEngine.parseYtdlpZipAppVersion(fakeBin))
         assertNull(YoutubeDlMediaEngine.parseYtdlpZipAppVersion(File(fakeBin.parentFile, "missing")))
     }
+
+    @Test
+    fun `parses instagram photo post metadata and strictly allows only cdninstagram and fbcdn urls`() {
+        assertEquals("DhMhXqtNNRW", YoutubeDlMediaEngine.extractInstagramPostShortcode("https://www.instagram.com/p/DhMhXqtNNRW/"))
+        assertNull(YoutubeDlMediaEngine.extractInstagramPostShortcode("https://evil.example.com/p/DhMhXqtNNRW/"))
+
+        assertTrue(YoutubeDlMediaEngine.isAllowedPhotoImageUrl(PlatformSource.INSTAGRAM, "https://scontent.cdninstagram.com/v/t51.82787-15/pic.jpg"))
+        assertTrue(YoutubeDlMediaEngine.isAllowedPhotoImageUrl(PlatformSource.INSTAGRAM, "https://instagram.fsub32-1.fna.fbcdn.net/v/pic.png"))
+        assertFalse(YoutubeDlMediaEngine.isAllowedPhotoImageUrl(PlatformSource.INSTAGRAM, "http://scontent.cdninstagram.com/v/pic.jpg"))
+        assertFalse(YoutubeDlMediaEngine.isAllowedPhotoImageUrl(PlatformSource.INSTAGRAM, "https://evil.example.com/pic.jpg"))
+
+        assertTrue(YoutubeDlMediaEngine.shouldAttemptPhotoFallback(PlatformSource.INSTAGRAM, "ERROR: [Instagram] No video formats found!"))
+        assertTrue(YoutubeDlMediaEngine.shouldAttemptPhotoFallback(PlatformSource.INSTAGRAM, "there is no video in this post"))
+        assertFalse(YoutubeDlMediaEngine.shouldAttemptPhotoFallback(PlatformSource.INSTAGRAM, "ERROR: This account is private. Login required"))
+        assertFalse(YoutubeDlMediaEngine.shouldAttemptPhotoFallback(PlatformSource.YOUTUBE, "ERROR: No video formats found!"))
+        assertFalse(YoutubeDlMediaEngine.shouldAttemptPhotoFallback(PlatformSource.DAILYMOTION, "ERROR: No video formats found!"))
+        assertFalse(YoutubeDlMediaEngine.shouldAttemptPhotoFallback(PlatformSource.TWITCH, "ERROR: No video formats found!"))
+
+        val sampleHtml = """
+            <html><head>
+            <meta content="Chonk The Fat Wizard Cat &#x1f9d9; on Instagram: &quot;blehhhh #cat&quot;" property="og:title" />
+            <meta name="twitter:title" content="Chonk The Fat Wizard Cat &#x1f9d9; (@fatchonkywizardcat) • Instagram photo" />
+            <meta content="https://scontent.cdninstagram.com/v/t51.82787-15/pic.jpg?stp=dst-jpg&amp;oe=1234" property="og:image" />
+            <meta property="og:url" content="https://www.instagram.com/fatchonkywizardcat/p/DhMhXqtNNRW/" />
+            </head></html>
+        """.trimIndent()
+        val parsed = YoutubeDlMediaEngine.parsePhotoMetaFromHtml(
+            canonicalUrl = "https://www.instagram.com/p/DhMhXqtNNRW/",
+            platform = PlatformSource.INSTAGRAM,
+            html = sampleHtml
+        )
+        assertNotNull(parsed)
+        assertTrue(parsed!!.isImageOnly)
+        assertEquals("@fatchonkywizardcat", parsed.creator)
+        assertEquals("blehhhh #cat", parsed.title)
+        assertEquals("https://scontent.cdninstagram.com/v/t51.82787-15/pic.jpg?stp=dst-jpg&oe=1234", parsed.imageDownloadUrl)
+
+        val videoHtml = sampleHtml.replace("</head>", """<meta property="og:video" content="https://scontent.cdninstagram.com/v/vid.mp4" /></head>""")
+        assertNull(YoutubeDlMediaEngine.parsePhotoMetaFromHtml("https://www.instagram.com/p/DhMhXqtNNRW/", PlatformSource.INSTAGRAM, videoHtml))
+    }
+
+    @Test
+    fun `supports photo fallback across pinterest, x, facebook, and tiktok with strict cdn checks`() {
+        // Pinterest oEmbed + resolution upgrade
+        assertTrue(YoutubeDlMediaEngine.shouldAttemptPhotoFallback(PlatformSource.PINTEREST, "ERROR: Unsupported URL: https://www.pinterest.com/pin/123/"))
+        assertTrue(YoutubeDlMediaEngine.isAllowedPhotoImageUrl(PlatformSource.PINTEREST, "https://i.pinimg.com/originals/a7/66/56/pic.jpg"))
+        assertFalse(YoutubeDlMediaEngine.isAllowedPhotoImageUrl(PlatformSource.PINTEREST, "https://evil.example.com/pic.jpg"))
+        val pinOembed = """{"title":"Next stop: Pinterest!","author_name":"Kent Brewster","thumbnail_url":"https://i.pinimg.com/236x/a7/66/56/a76656e966b1958f568d63c3f1c05aec.jpg"}"""
+        val pinParsed = YoutubeDlMediaEngine.parsePinterestOembedJson("https://www.pinterest.com/pin/99360735500167749/", pinOembed)
+        assertNotNull(pinParsed)
+        assertTrue(pinParsed!!.isImageOnly)
+        assertEquals("Kent Brewster", pinParsed.creator)
+        assertEquals("Next stop: Pinterest!", pinParsed.title)
+        assertEquals(
+            listOf(
+                "https://i.pinimg.com/originals/a7/66/56/a76656e966b1958f568d63c3f1c05aec.jpg",
+                "https://i.pinimg.com/736x/a7/66/56/a76656e966b1958f568d63c3f1c05aec.jpg",
+                "https://i.pinimg.com/236x/a7/66/56/a76656e966b1958f568d63c3f1c05aec.jpg"
+            ),
+            YoutubeDlMediaEngine.buildPhotoImageCandidates(PlatformSource.PINTEREST, pinParsed.imageDownloadUrl!!)
+        )
+
+        // X accepts pbs.twimg.com/media/ and rejects profile avatars
+        assertTrue(YoutubeDlMediaEngine.shouldAttemptPhotoFallback(PlatformSource.X, "ERROR: [twitter] 123: No video could be found in this tweet"))
+        assertTrue(YoutubeDlMediaEngine.isAllowedPhotoImageUrl(PlatformSource.X, "https://pbs.twimg.com/media/GAbCdEf1234.jpg?name=medium"))
+        assertFalse(YoutubeDlMediaEngine.isAllowedPhotoImageUrl(PlatformSource.X, "https://pbs.twimg.com/profile_images/123/avatar_400x400.jpg"))
+        val xHtml = """
+            <html><head>
+            <meta property="og:title" content="NASA (@NASA) on X" />
+            <meta property="og:description" content="New nebula view" />
+            <meta property="og:image" content="https://pbs.twimg.com/media/GAbCdEf1234.jpg?name=large" />
+            </head></html>
+        """.trimIndent()
+        val xParsed = YoutubeDlMediaEngine.parsePhotoMetaFromHtml("https://x.com/NASA/status/123456789", PlatformSource.X, xHtml)
+        assertNotNull(xParsed)
+        assertEquals("@NASA", xParsed!!.creator)
+        assertEquals("New nebula view", xParsed.title)
+        assertEquals("https://pbs.twimg.com/media/GAbCdEf1234.jpg?name=orig", YoutubeDlMediaEngine.upgradePhotoImageUrl(PlatformSource.X, xParsed.imageDownloadUrl!!))
+        val xAvatarOnly = xHtml.replace("/media/GAbCdEf1234.jpg?name=large", "/profile_images/123/avatar_400x400.jpg")
+        assertNull(YoutubeDlMediaEngine.parsePhotoMetaFromHtml("https://x.com/NASA/status/123456789", PlatformSource.X, xAvatarOnly))
+
+        // Facebook rejects static assets and accepts fbcdn photos
+        assertTrue(YoutubeDlMediaEngine.isAllowedPhotoImageUrl(PlatformSource.FACEBOOK, "https://scontent.fsub32-1.fna.fbcdn.net/v/t39.30808-6/photo.jpg"))
+        assertFalse(YoutubeDlMediaEngine.isAllowedPhotoImageUrl(PlatformSource.FACEBOOK, "https://static.xx.fbcdn.net/rsrc.php/v3/y/r/logo.png"))
+        assertFalse(YoutubeDlMediaEngine.isAllowedPhotoImageUrl(PlatformSource.FACEBOOK, "https://external.fbcdn.net/safe_image.php?d=123"))
+
+        // Facebook unsupported photo path fallback enabled; TikTok photo slideshow excluded
+        assertTrue(YoutubeDlMediaEngine.shouldAttemptPhotoFallback(PlatformSource.FACEBOOK, "ERROR: Unsupported URL: https://www.facebook.com/photo/?fbid=123"))
+        assertFalse(YoutubeDlMediaEngine.shouldAttemptPhotoFallback(PlatformSource.TIKTOK, "ERROR: Unsupported URL: https://www.tiktok.com/@burberry/photo/7475761007382629634"))
+        assertFalse(YoutubeDlMediaEngine.shouldAttemptPhotoFallback(PlatformSource.TIKTOK, "ERROR: [TikTok] No video formats found"))
+    }
 }

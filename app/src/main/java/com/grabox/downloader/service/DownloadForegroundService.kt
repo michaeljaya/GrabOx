@@ -13,21 +13,21 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.grabox.downloader.MainActivity
+import com.grabox.downloader.R
 import com.grabox.downloader.domain.AppLanguage
-import com.grabox.downloader.domain.grabOxStringsFor
 
 class DownloadForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        ensureChannel(this)
+        ensureChannel(this, AppLanguage.ID)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val lang = intent?.getStringExtra(EXTRA_LANGUAGE)?.let { raw ->
             runCatching { AppLanguage.valueOf(raw) }.getOrNull()
         } ?: AppLanguage.ID
-        val strings = grabOxStringsFor(lang)
+        ensureChannel(this, lang)
         val title = intent?.getStringExtra(EXTRA_TITLE)
             ?: if (lang == AppLanguage.ENG) "Processing GrabOx download" else "Memproses unduhan GrabOx"
         val detail = intent?.getStringExtra(EXTRA_DETAIL)
@@ -103,18 +103,22 @@ class DownloadForegroundService : Service() {
             }
         }
 
-        private fun ensureChannel(context: Context) {
-            val manager = context.getSystemService(NotificationManager::class.java)
-            if (manager?.getNotificationChannel(CHANNEL_ID) == null) {
-                val channel = NotificationChannel(
-                    CHANNEL_ID,
-                    "Unduhan GrabOx",
-                    NotificationManager.IMPORTANCE_LOW
-                ).apply {
-                    description = "Menampilkan progres unduhan MP3 dan MP4 di latar belakang"
-                }
-                manager?.createNotificationChannel(channel)
+        private fun ensureChannel(context: Context, language: AppLanguage) {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            val channelName = if (language == AppLanguage.ENG) "GrabOx Downloads" else "Unduhan GrabOx"
+            val channelDesc = if (language == AppLanguage.ENG) {
+                "Shows background download progress for MP3, MP4, and photos"
+            } else {
+                "Menampilkan progres unduhan MP3, MP4, dan foto di latar belakang"
             }
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                channelName,
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = channelDesc
+            }
+            manager.createNotificationChannel(channel)
         }
 
         private fun buildNotification(
@@ -134,7 +138,7 @@ class DownloadForegroundService : Service() {
             )
 
             return NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setSmallIcon(R.drawable.ic_download)
                 .setContentTitle(title)
                 .setContentText(detail)
                 .setContentIntent(pendingIntent)

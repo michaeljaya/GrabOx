@@ -60,11 +60,8 @@ object AudioWaveformExtractor {
         cacheDir: File? = null,
         binCount: Int = DEFAULT_BIN_COUNT
     ): WaveformState = withContext(Dispatchers.IO) {
-        val targetUrl = streamUrl?.trim()
-        if (!isSafeHttpsStreamUrl(targetUrl)) {
-            return@withContext WaveformState.Unavailable
-        }
-        val safeUrl = targetUrl!!
+        val safeUrl = streamUrl?.trim()?.takeIf { isSafeHttpsStreamUrl(it) }
+            ?: return@withContext WaveformState.Unavailable
         val safeHeaders = sanitizeHeaders(headers)
         val count = binCount.coerceIn(16, 128)
         val deadlineMs = System.currentTimeMillis() + MAX_EXTRACT_WALL_MS
@@ -992,7 +989,8 @@ object AudioWaveformExtractor {
                             raw[left] * (1.0 - t) + raw[right] * t
                         }
                         left != null -> raw[left]
-                        else -> raw[right!!]
+                        right != null -> raw[right]
+                        else -> raw[i]
                     }
                 }
             }

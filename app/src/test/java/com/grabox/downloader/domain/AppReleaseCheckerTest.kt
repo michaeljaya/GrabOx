@@ -200,4 +200,37 @@ class AppReleaseCheckerTest {
             )
         )
     }
+
+    @Test
+    fun `parses latest release notes even on current version and formats markdown blocks`() {
+        val json = """
+            {
+              "tag_name": "v2.1.13",
+              "draft": false,
+              "prerelease": false,
+              "published_at": "2026-12-28T09:00:00Z",
+              "html_url": "https://github.com/michaeljaya/GrabOx/releases/tag/v2.1.13",
+              "body": "### What's New\r\n- Fix **FFmpeg** edit speed\r\n- Added `Instagram` photo downloads\r\n\r\nSee [details](https://github.com/michaeljaya/GrabOx).",
+              "assets": [ { "name": "GrabOx-v2.1.13-arm64.apk" } ]
+            }
+        """.trimIndent()
+        val sameVersion = AppReleaseChecker.parseLatestReleaseJson(json, currentVersion = "2.1.13")
+        assertNotNull(sameVersion)
+        assertFalse(sameVersion!!.isNewerThanCurrent)
+        assertTrue(sameVersion.releaseNotes.contains("What's New"))
+        assertEquals("28 Des 2026", AppReleaseChecker.formatReleaseDate(sameVersion.publishedAt, AppLanguage.ID))
+        assertEquals("Dec 28, 2026", AppReleaseChecker.formatReleaseDate(sameVersion.publishedAt, AppLanguage.ENG))
+
+        val blocks = AppReleaseChecker.parseReleaseNotes(sameVersion.releaseNotes)
+        assertEquals(
+            listOf(
+                ReleaseNoteBlock.Heading("What's New"),
+                ReleaseNoteBlock.Bullet("Fix FFmpeg edit speed"),
+                ReleaseNoteBlock.Bullet("Added Instagram photo downloads"),
+                ReleaseNoteBlock.Paragraph("See details.")
+            ),
+            blocks
+        )
+        assertTrue(AppReleaseChecker.parseReleaseNotes("   ").isEmpty())
+    }
 }

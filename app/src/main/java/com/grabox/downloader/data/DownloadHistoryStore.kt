@@ -108,7 +108,8 @@ class DownloadHistoryStore(context: Context) {
                             errorMessage = obj.optString("errorMessage").takeIf { it.isNotBlank() },
                             createdAtMillis = obj.optLong("createdAtMillis", System.currentTimeMillis()),
                             completedAtMillis = obj.optLong("completedAtMillis", -1L).takeIf { it >= 0L },
-                            targetFileName = obj.optString("targetFileName").takeIf { it.isNotBlank() }
+                            targetFileName = obj.optString("targetFileName").takeIf { it.isNotBlank() },
+                            imageDownloadUrl = obj.optString("imageDownloadUrl").takeIf { it.isNotBlank() }
                         )
                     )
                 }
@@ -154,6 +155,7 @@ class DownloadHistoryStore(context: Context) {
                 put("createdAtMillis", job.createdAtMillis)
                 put("completedAtMillis", job.completedAtMillis ?: -1L)
                 put("targetFileName", job.targetFileName ?: "")
+                put("imageDownloadUrl", job.imageDownloadUrl ?: "")
             }
             array.put(obj)
         }

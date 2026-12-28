@@ -22,7 +22,7 @@
 <p>
   <a href="https://kotlinlang.org/"><img src="https://img.shields.io/badge/Kotlin-2.3.21-7F52FF?style=flat&logo=kotlin&logoColor=white" alt="Kotlin 2.3.21" /></a>
   <a href="https://github.com/michaeljaya/GrabOx/releases"><img src="https://img.shields.io/badge/Android-8.0%2B%20(API%2026--34)-1D78F2?style=flat&logo=android&logoColor=white" alt="Android 8.0+ (API 26-34)" /></a>
-  <a href="https://developer.android.com/media/media3"><img src="https://img.shields.io/badge/Media3-1.11.1-0F6AE0?style=flat" alt="Media3 1.11.1" /></a>
+  <a href="https://developer.android.com/media/media3"><img src="https://img.shields.io/badge/Media3-1.11.2-0F6AE0?style=flat" alt="Media3 1.11.2" /></a>
   <a href="https://ffmpeg.org/"><img src="https://img.shields.io/badge/FFmpeg-local-16A34A?style=flat&logo=ffmpeg&logoColor=white" alt="FFmpeg local" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-CA8A04?style=flat" alt="License GPL-3.0" /></a>
 </p>
@@ -39,7 +39,7 @@ Download the signed 64-bit ARM APK from the [GitHub Releases](https://github.com
 
 | APK Release | Architecture |
 | :--- | :--- |
-| `GrabOx-v2.1.12-arm64.apk` | 64-bit ARM Android phones and tablets (`arm64-v8a`) |
+| `GrabOx-v2.2.0-arm64.apk` | 64-bit ARM Android phones and tablets (`arm64-v8a`) |
 
 GrabOx also checks GitHub Releases for newer verified APKs, syncs `yt-dlp` over the `STABLE` OTA channel, and displays version updates per module inside **About GrabOx → Supporting Components**.
 
@@ -62,7 +62,7 @@ GrabOx also checks GitHub Releases for newer verified APKs, syncs `yt-dlp` over 
 | :--- | :--- |
 | **YouTube** | Standard videos (`youtube.com/watch`), `youtu.be/`, `/shorts/`, `/live/`, `/embed/`, YouTube Music |
 | **Instagram** | Reels (`/reel/`, `/reels/`), Video Posts (`/p/`), `/tv/`, Multi-clip Carousels |
-| **TikTok** | `@user/video/...`, `@user/photo/...`, `/t/`, `/v/`, `vm.tiktok.com`, `vt.tiktok.com` |
+| **TikTok** | `@user/video/...`, `/t/`, `/v/`, `vm.tiktok.com`, `vt.tiktok.com` |
 | **X (Twitter)** | Public video tweets (`x.com` / `twitter.com` `/status/`, `/statuses/`, `/i/videos/`, `/i/spaces/`, `/i/broadcasts/`) |
 | **Facebook** | Reels (`/reel/`), Watch (`/watch/`), `/share/`, `/video.php`, `fb.com`, `fb.watch` |
 | **Pinterest** | Public video pins (`pinterest.*` `/pin/...`) and `pin.it` shortlinks |
@@ -150,7 +150,7 @@ GrabOx interface workflow across **Light Theme** and **Dark Theme** (ordered fro
 
 ## Local Build
 
-Built with Android Gradle Plugin `8.13.2`, Kotlin `2.3.21`, Jetpack Compose BOM `2026.06.01`, Media3 `1.11.1`, `youtubedl-android` `0.18.1`, `compileSdk 36`, `minSdk 26`, and `targetSdk 34` (JDK `17` / `21`). Configure Android SDK (`ANDROID_HOME` or `local.properties`), then run unit tests, lint, and debug build:
+Built with Android Gradle Plugin `8.13.2`, Kotlin `2.3.21`, Jetpack Compose BOM `2026.06.01`, Media3 `1.11.2`, `youtubedl-android` `0.18.1`, `compileSdk 36`, `minSdk 26`, and `targetSdk 34` (JDK `17` / `21`). Configure Android SDK (`ANDROID_HOME` or `local.properties`), then run unit tests, lint, and debug build:
 
 ```powershell
 .\gradlew.bat testDebugUnitTest lintDebug assembleDebug

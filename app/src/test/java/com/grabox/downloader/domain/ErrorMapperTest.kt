@@ -29,6 +29,10 @@ class ErrorMapperTest {
             ErrorMapper.mapExtractorException("ERROR: [Instagram] No video formats found!").code
         )
         assertEquals(
+            GrabOxErrorCode.ERR_TIKTOK_PHOTO_UNSUPPORTED,
+            ErrorMapper.mapExtractorException("ERROR: Unsupported URL: https://www.tiktok.com/@burberry/photo/7475761007382629634").code
+        )
+        assertEquals(
             GrabOxErrorCode.ERR_STORAGE_LOW,
             ErrorMapper.mapExtractorException("Gagal membuat entri MediaStore di Music/GrabOx", isDuringDownload = true).code
         )
@@ -74,5 +78,13 @@ class ErrorMapperTest {
             "Menyiapkan unduhan lokal..." to null,
             splitStatusActionAndMetric("Menyiapkan unduhan lokal...")
         )
+    }
+
+    @Test
+    fun `does not misclassify native linker abi mismatch path containing ffmpeg as ffmpeg transcoding error`() {
+        val abiErr = "CANNOT LINK EXECUTABLE \"/system/bin/ndk_translation\": \"/data/data/com.grabox/packages/ffmpeg/usr/lib/libandroid.so\" is for EM_AARCH64 instead of EM_X86_64"
+        val mapped = ErrorMapper.mapExtractorException(abiErr, language = AppLanguage.ID)
+        assertEquals(GrabOxErrorCode.ERR_UNKNOWN, mapped.code)
+        assertTrue(mapped.userMessage.contains("arsitektur perangkat"))
     }
 }
